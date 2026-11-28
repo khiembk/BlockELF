@@ -1,0 +1,69 @@
+# T1 pilot (T1a, rho=0.10): identical to train_owt_ELF-B_block16.yml, warm-started
+# from the SAME pretrained ELF-B-OWT checkpoint as the original production run, with
+# block_round_zero_mix=0.0 (the historical default -- this IS the production config,
+# just capped to a short pilot length and writing to its own output_dir so nothing
+# existing is touched). See docs/owt_t1_round_curriculum_implementation.md.
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.10  # T1a
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 4000  # short pilot: stop cleanly after 4000 micro-batch steps
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.004930
+eval_freq: 0.024648
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1pilot-t1a"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-t1pilot-t1a
+
+seed: 42

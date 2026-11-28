@@ -127,6 +127,13 @@ class Config:
     warmup_epochs: float = None
     warmup_steps: int = 5000
     batch_size: int = None
+    # Opt-in absolute global_step cap for short pilot runs (e.g. T1 round-sampling-
+    # curriculum pilots, docs/owt_t1_round_curriculum_implementation.md). None (default)
+    # preserves historical behavior exactly -- training runs the full epochs*steps_per_
+    # epoch schedule, unaffected. When set, the training loop breaks cleanly (falling
+    # through to the existing unconditional final save_checkpoint call) once
+    # global_step reaches this value, rather than being killed mid-write.
+    max_train_steps: int = None
     global_batch_size: int = 512
     lr: float = None
     blr: float = 5e-5

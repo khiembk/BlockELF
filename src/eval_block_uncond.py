@@ -175,6 +175,17 @@ def main():
     empty_count = sum(1 for h in hypotheses if not h.strip())
     nonempty = [h for h in hypotheses if h.strip()]
 
+    # Save generated text BEFORE computing PPL: PPL loads a separate GPT-2-large judge
+    # model and can OOM on a contended/shared GPU (e.g. another process's training run)
+    # even after generation itself succeeded -- saving first means that failure mode
+    # doesn't also lose the (expensive-to-regenerate) samples themselves.
+    if args.out_path:
+        os.makedirs(os.path.dirname(args.out_path) or ".", exist_ok=True)
+        with open(args.out_path, "w", encoding="utf-8") as f:
+            for i, text in enumerate(hypotheses):
+                f.write(json.dumps({"id": i, "generated": text}, ensure_ascii=False) + "\n")
+        log_for_0(f"Saved {len(hypotheses)} generated texts to {args.out_path}")
+
     ppl_results = None
     if nonempty:
         ppl_results = ppl_metrics.record_generative_perplexity(
@@ -191,13 +202,6 @@ def main():
     else:
         log_for_0("Gen. PPL: skipped (all samples empty)")
     log_for_0("=" * 60)
-
-    if args.out_path:
-        os.makedirs(os.path.dirname(args.out_path) or ".", exist_ok=True)
-        with open(args.out_path, "w", encoding="utf-8") as f:
-            for i, text in enumerate(hypotheses):
-                f.write(json.dumps({"id": i, "generated": text}, ensure_ascii=False) + "\n")
-        log_for_0(f"Saved {len(hypotheses)} generated texts to {args.out_path}")
 
     if args.run_manifest_path:
         manifest = {

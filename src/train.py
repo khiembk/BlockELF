@@ -588,6 +588,14 @@ def run_training(config):
             global_step += 1
             epoch_pbar.update(1)
 
+            hit_max_train_steps = (
+                config.max_train_steps is not None and global_step >= config.max_train_steps
+            )
+            if hit_max_train_steps:
+                log_for_0(f"Reached max_train_steps={config.max_train_steps} at step {global_step} "
+                          f"-- stopping cleanly (short pilot run).")
+                break
+
             if global_step % config.log_freq == 0:
                 jax.tree_util.tree_map(lambda x: x.block_until_ready(), state.params)
                 gathered = get_metrics(train_metrics)
@@ -650,6 +658,13 @@ def run_training(config):
                     _maybe_save_best(state, global_step, eval_ppl, eval_entropy, eval_bleu)
 
         epoch_pbar.close()
+
+        if hit_max_train_steps:
+            # Short pilot run stopping early mid-epoch: skip the "epoch completed"
+            # bookkeeping below (which would incorrectly mark a partial epoch as done)
+            # and fall straight through to the unconditional final save after this loop.
+            break
+
         current_epoch = epoch + 1
 
         state = jax_utils.replicate(jax_utils.unreplicate(state).replace(epoch=current_epoch))
