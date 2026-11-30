@@ -73,6 +73,46 @@ class Config:
     # to keep existing behavior. See utils/block_utils.sample_block_round's `rho` arg.
     block_round_zero_mix: float = 0.0
 
+    # OWT-only opt-in next-committed-block-weighted flow-matching loss (docs/
+    # owt_rho_finding.md's commit-aware-loss follow-up). L_flow = (1-lambda)*L_all +
+    # lambda*L_next, where L_all is the existing full-active-region loss (unchanged
+    # formula/batch-pooled denominator) and L_next restricts the SAME per-token losses
+    # to the next committed block (active positions in [boundary, boundary+block_size)).
+    # Default 0.0 takes the exact original train_step.py code path (no new RNG draws,
+    # no extra arithmetic on the gradient-producing loss) -- see train_step.py's
+    # `use_next_block_weight` gate. train.py's run_training validates this field
+    # (0 <= lambda < 1, requires use_block_revelation=True, use_staggered_noise=False,
+    # and an OWT data_path) before training starts; train_step.py itself does not
+    # validate (consistent with block_round_zero_mix).
+    block_next_loss_weight: float = 0.0
+
+    # OWT-only opt-in committed-prefix corruption (exposure-bias mitigation, docs/
+    # owt_rho_finding.md's follow-up: the lambda loss-reweighting ablation made things
+    # worse, consistent with "more fine-tuning steps on an already-collapsing
+    # checkpoint" dominating whatever lambda does -- this instead targets the actual
+    # suspected root cause directly: training always sees the REAL committed target
+    # prefix, but inference's committed prefix is self-generated and, once a
+    # repetition template starts, every subsequent commit reinforces it). With
+    # probability `prefix_corrupt_prob`, each COMMITTED TARGET token's id (never
+    # source/cond, never active-region) is replaced with a uniformly random vocab id
+    # BEFORE the frozen T5 encoder runs -- i.e. a token-ID swap, not post-encoding
+    # embedding noise (these are different experiments; see train_step.py). Flows
+    # through x0 -> denoiser_z (committed positions stay noise-free per add_noise's
+    # clean_mask, so denoiser_z==x0 there) -> self-conditioning's restore_cond (reads
+    # x0, so corruption is NOT silently overwritten) -- the model's committed
+    # conditioning genuinely reflects the corrupted tokens. decoder_targets (CE loss)
+    # and all active-position FM targets are read from the ORIGINAL uncorrupted
+    # batch["input_ids"], never the corrupted copy. Default 0.0 takes the exact
+    # original code path (same RNG consumption: the extra RNG split only happens
+    # when this is > 0, see train_step.py). Requires `vocab_size` to be set (train.py
+    # sets it automatically after loading the tokenizer).
+    prefix_corrupt_prob: float = 0.0
+
+    # Vocabulary size, set automatically by train.py after loading the tokenizer (not
+    # meant to be set directly in a YAML config). Only read by train_step.py when
+    # prefix_corrupt_prob > 0 (to sample replacement token ids in-range).
+    vocab_size: int = None
+
     # Staggered-noise training — a faithful port of SetDLM's StaggeredNoise schedule
     # (see utils/block_utils.compute_staggered_timesteps / _staggered_bk), only
     # meaningful when use_block_revelation is also True. Replaces the discrete

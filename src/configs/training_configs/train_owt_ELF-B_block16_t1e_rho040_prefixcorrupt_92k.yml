@@ -1,0 +1,85 @@
+# T1e full run: block_round_zero_mix=0.4 (fixed, matching T1c exactly), plus the NEW
+# committed-prefix corruption option (prefix_corrupt_prob=0.15), warm-started FRESH
+# from the same pretrained ELF-B-OWT checkpoint as T1b/T1c/T1d (NOT a continuation),
+# targeting ~92,000 steps -- the same step count as T1c, so this is a clean, isolated
+# A/B comparison against T1c (same rho, same step count, only prefix corruption added).
+#
+# Motivation: the commit-aware-loss (lambda) ablation on top of T1c's checkpoint made
+# things worse at N=1000 (seq-rep-4 0.235->0.272, looping 10.7%->15.9%, MAUVE
+# 0.588->0.449 after 12k more steps) -- evidence that "more fine-tuning steps on an
+# already-collapsing checkpoint" dominates whatever lambda does, not that lambda
+# specifically helps. This instead targets the actual suspected root cause directly:
+# training always sees the REAL committed target prefix, but inference's committed
+# prefix is self-generated, and once a repetition template starts, every subsequent
+# commit reinforces it (prior oracle-prefix experiments showed much greater repetition
+# under self-generated vs real committed prefixes). With probability 0.15, each
+# committed TARGET token id (never source, never active) is replaced with a random
+# vocab id before the frozen T5 encoder runs -- see train_step.py's prefix_corrupt_prob
+# implementation and its isolation from the decoder (CE) branch, which stays a clean,
+# uncorrupted baseline throughout. Checkpoints saved every ~4000 steps for periodic
+# offline evaluation (PPL/entropy/seq-rep-4/MAUVE, N=100).
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.4  # fixed, same as T1c -- only prefix corruption differs
+prefix_corrupt_prob: 0.15  # T1e: exposure-bias mitigation
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 92000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # ~every 4000 steps (4000/405716)
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1e-rho040-prefixcorrupt-92k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-t1e-rho040-prefixcorrupt-92k
+
+seed: 42

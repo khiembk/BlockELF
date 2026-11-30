@@ -1,0 +1,78 @@
+# T1d full run: block_round_zero_mix=0.6, warm-started fresh from the same pretrained
+# ELF-B-OWT checkpoint as T1b/T1c (NOT a continuation of T1c), targeting ~92,000 steps.
+# T1c (rho=0.4) was a real, moderate improvement over T1b (rho=0.25) at matched step
+# counts, but the follow-up commit-aware-loss (lambda) ablation on TOP of T1c made
+# things worse at N=1000 (seq-rep-4 0.235->0.272, looping 10.7%->15.9%, MAUVE
+# 0.588->0.449 after 12k more steps) -- evidence that "more fine-tuning steps" alone
+# drives collapse forward regardless of lambda, not that lambda specifically helps.
+# This run instead pushes rho further (0.4->0.6) at the SAME 92k step count as T1c,
+# to see whether a stronger round-sampling curriculum (not loss reweighting) continues
+# to help, per the simulation's late-vs-early weight ratio: rho=0.6 -> ~1.7x (vs ~2.5x
+# at rho=0.4), albeit with steeply diminishing returns and ~61% of every minibatch now
+# forced to the degenerate k=0 round (see docs/owt_rho_finding.md). Checkpoints saved
+# every ~4000 steps for periodic offline evaluation (PPL/entropy/seq-rep-4/MAUVE,
+# N=100), NOT via the built-in training-time eval (eval_freq=999).
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.6  # T1d
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 92000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # ~every 4000 steps (4000/405716)
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1d-rho060-92k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-t1d-rho060-92k
+
+seed: 42

@@ -11,7 +11,10 @@ from utils.sampling_utils import (
     sample_cfg_scale, add_noise, sample_timesteps,
     net_out_to_v_x, restore_cond, broadcast_t,
 )
-from utils.block_utils import sample_block_round, compute_staggered_timesteps, build_committed_context
+from utils.block_utils import (
+    sample_block_round, compute_staggered_timesteps, build_committed_context,
+    next_block_mask_from_boundary,
+)
 
 
 Array = jnp.ndarray
@@ -71,6 +74,9 @@ def train_step(
     clean_mask = cond_seq_mask
     t_pos = None
     role_clean_mask = None
+    encoder_input_ids = batch["input_ids"]
+    prefix_corrupt_prob = float(getattr(config, "prefix_corrupt_prob", 0.0))
+    prefix_corruption_applied = False
     if config.use_block_revelation:
         if config.use_staggered_noise:
             # Faithful SetDLM-style schedule (see block_utils.compute_staggered_timesteps):
@@ -87,6 +93,17 @@ def train_step(
             # every pre-Fix-C staggered-noise checkpoint already trained with).
             pass
         else:
+            # OWT-only opt-in committed-prefix corruption (config.prefix_corrupt_prob,
+            # see configs/config.py): derived via fold_in off `current_step_rng` with a
+            # tag disjoint from the 10-way split above, NOT by splitting `block_rng` --
+            # so `block_rng` passed to sample_block_round below (and hence the sampled
+            # round k itself) is COMPLETELY independent of prefix_corrupt_prob, not just
+            # byte-identical at 0.0. This keeps the round-sampling/frac_k0/etc.
+            # diagnostics directly comparable across prefix_corrupt_prob settings.
+            if prefix_corrupt_prob > 0.0:
+                corrupt_rng = jax.random.fold_in(current_step_rng, 0x50AC)
+                corrupt_mask_rng, corrupt_tok_rng = jax.random.split(corrupt_rng)
+
             committed_mask_2d, active_mask_2d, boundary = sample_block_round(
                 block_rng, batch["cond_seq_mask"], batch["attention_mask"], config.block_size,
                 rho=getattr(config, "block_round_zero_mix", 0.0),
@@ -104,6 +121,43 @@ def train_step(
             # this step's randomly-sampled active-region noise, which inference's
             # fresh re-encoding of only-ever-committed context can never replicate.
             role_clean_mask = clean_mask[:, :, 0]
+
+            if prefix_corrupt_prob > 0.0:
+                # Token-ID swap BEFORE the frozen T5 encoder runs (distinct from
+                # post-encoding embedding noise) -- committed TARGET positions only
+                # (never source/cond, never active). Flows through encode_text -> x0
+                # -> denoiser_z (committed positions are noise-free per add_noise's
+                # clean_mask override, so denoiser_z==x0 there) -> self-conditioning's
+                # restore_cond (reads x0, which already carries the corruption, so it
+                # is never silently overwritten with the clean value). decoder_targets
+                # (CE loss) and all active-position FM targets below still read the
+                # ORIGINAL batch["input_ids"], never this corrupted copy.
+                committed_target_mask = committed_mask_2d * (1.0 - batch["cond_seq_mask"])
+                do_corrupt = jax.random.bernoulli(
+                    corrupt_mask_rng, prefix_corrupt_prob, committed_target_mask.shape,
+                )
+                corrupt_here = (committed_target_mask > 0) & do_corrupt
+                random_tokens = jax.random.randint(
+                    corrupt_tok_rng, batch["input_ids"].shape, 0, config.vocab_size,
+                    dtype=batch["input_ids"].dtype,
+                )
+                encoder_input_ids = jnp.where(corrupt_here, random_tokens, batch["input_ids"])
+                prefix_corruption_applied = True
+
+    # OWT-only opt-in next-committed-block-weighted flow loss (config.block_next_loss_
+    # weight, see configs/config.py and docs/owt_rho_finding.md's commit-aware-loss
+    # follow-up). `config` is baked in via functools.partial before this function is
+    # pmap'd (see train.py's p_train_step) and is therefore a plain Python object at
+    # trace time -- `lam`/`use_next_block_weight` are ordinary Python values, not JAX
+    # tracers, so this whole block is skipped entirely at TRACE time (not merely
+    # masked out at run time) whenever lambda == 0.0, the default for every existing
+    # config. No new RNG draws occur anywhere in this file as a result of this option.
+    lam = float(getattr(config, "block_next_loss_weight", 0.0))
+    use_next_block_weight = (
+        lam > 0.0 and config.use_block_revelation and not config.use_staggered_noise
+    )
+    if use_next_block_weight:
+        next_block_mask = next_block_mask_from_boundary(active_mask_2d, boundary, config.block_size)
 
     # Only pass a real (padding-excluding) attention_mask to the ELF denoiser's own
     # self-attention when role_clean_mask is also active -- the model combines the two
@@ -125,13 +179,30 @@ def train_step(
         encoder_attention_mask = encoder_attention_mask * (1 - drop * block_mask)
 
     x0 = encode_text(
-        input_ids=batch["input_ids"],
+        input_ids=encoder_input_ids,
         attention_mask=encoder_attention_mask,
         encoder_apply_fn=encoder_apply_fn,
         encoder_params=encoder_params,
         latent_mean=latent_mean,
         latent_std=latent_std,
     )
+    if prefix_corruption_applied:
+        # Decoder (CE) branch must stay a clean, uncorrupted baseline -- matching the
+        # established "leave decoder branch untouched" isolation already used for
+        # block_next_loss_weight, and the corruption feature's own requirement to
+        # preserve decoder ground truth. Re-encode the ORIGINAL (uncorrupted) token
+        # ids specifically for decoder_z below; the denoiser branch keeps using the
+        # corrupted `x0` above -- that IS the exposure-bias experiment.
+        x0_decoder = encode_text(
+            input_ids=batch["input_ids"],
+            attention_mask=encoder_attention_mask,
+            encoder_apply_fn=encoder_apply_fn,
+            encoder_params=encoder_params,
+            latent_mean=latent_mean,
+            latent_std=latent_std,
+        )
+    else:
+        x0_decoder = x0
 
     t = sample_timesteps(
         t_rng, batch_size,
@@ -158,6 +229,9 @@ def train_step(
     if config.label_drop_prob > 0:
         denoiser_z = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(denoiser_z), denoiser_z)
         x0 = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0), x0)
+        x0_decoder = jnp.where(
+            drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0_decoder), x0_decoder,
+        )
 
     decoder_targets = batch["input_ids"]  # (B, S)
     decoder_step_active = jax.random.bernoulli(decoder_step_rng, decoder_prob)
@@ -169,8 +243,8 @@ def train_step(
         * config.decoder_p_std + config.decoder_p_mean
     )
     decoder_lambda_t = jax.nn.sigmoid(decoder_z_vals).reshape(batch_size, seq_length, 1)
-    decoder_noise = jax.random.normal(decoder_noise_rng, x0.shape, dtype=x0.dtype) * decoder_noise_scale
-    decoder_z = decoder_lambda_t * x0 + (1 - decoder_lambda_t) * decoder_noise
+    decoder_noise = jax.random.normal(decoder_noise_rng, x0_decoder.shape, dtype=x0_decoder.dtype) * decoder_noise_scale
+    decoder_z = decoder_lambda_t * x0_decoder + (1 - decoder_lambda_t) * decoder_noise
 
     t_expanded = broadcast_t(t_phys, ndim=3)
     v_target = (x0 - denoiser_z) / jnp.maximum(1 - t_expanded, t_eps)
@@ -280,7 +354,7 @@ def train_step(
             log_probs = jax.nn.log_softmax(decoder_logits.astype(jnp.float32), axis=-1)
             ce = -jnp.take_along_axis(log_probs, decoder_targets[..., None], axis=-1).squeeze(-1)
             ce_loss = (ce * loss_mask).sum() / jnp.maximum(loss_mask.sum(), 1.0)
-            return ce_loss, ce_loss, jnp.zeros(())
+            return ce_loss, ce_loss, jnp.zeros(()), jnp.zeros(()), jnp.zeros(())
 
         def _denoiser_branch(_):
             # Denoiser mode: x0-noised latent (denoiser_z) at random t, L2 loss on velocity.
@@ -309,21 +383,34 @@ def train_step(
                 params, denoiser_z, denoiser_t, base_v_target=v_target, x_tokens=x0,
             )
             per_dim_loss = (v_pred - v_final_target) ** 2
-            l2_loss = reduce_token_loss(jnp.mean(per_dim_loss, axis=-1), loss_mask)
-            return l2_loss, jnp.zeros(()), l2_loss
+            per_token_loss = jnp.mean(per_dim_loss, axis=-1)
+            # l2_all is EXACTLY the historical l2_loss computation (same call, same
+            # args) -- at lambda=0.0 (use_next_block_weight False) this IS the
+            # gradient-producing loss, unchanged. Only when lambda>0 do we also
+            # compute l2_next and combine; that combination never runs at lambda=0.
+            l2_all = reduce_token_loss(per_token_loss, loss_mask)
+            if use_next_block_weight:
+                l2_next = reduce_token_loss(per_token_loss, next_block_mask)
+                weighted_l2 = (1.0 - lam) * l2_all + lam * l2_next
+            else:
+                l2_next = jnp.zeros(())
+                weighted_l2 = l2_all
+            return weighted_l2, jnp.zeros(()), l2_all, l2_all, l2_next
 
-        loss, ce_loss, l2_loss = jax.lax.cond(
+        loss, ce_loss, l2_loss, l2_all_loss, l2_next_loss = jax.lax.cond(
             decoder_step_active, _decoder_branch, _denoiser_branch, None,
         )
-        return loss, (l2_loss, ce_loss)
+        return loss, (l2_loss, ce_loss, l2_all_loss, l2_next_loss)
 
     grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
-    (loss, (l2_loss_val, ce_loss_val)), grads = grad_fn(state.params)
+    (loss, (l2_loss_val, ce_loss_val, l2_all_loss_val, l2_next_loss_val)), grads = grad_fn(state.params)
 
     grads = jax.lax.pmean(grads, axis_name="batch")
     loss = jax.lax.pmean(loss, axis_name="batch")
     l2_loss_val = jax.lax.pmean(l2_loss_val, axis_name="batch")
     ce_loss_val = jax.lax.pmean(ce_loss_val, axis_name="batch")
+    l2_all_loss_val = jax.lax.pmean(l2_all_loss_val, axis_name="batch")
+    l2_next_loss_val = jax.lax.pmean(l2_next_loss_val, axis_name="batch")
 
     new_state = state.apply_gradients(grads=grads, dropout_rng=new_dropout_rng)
 
@@ -351,6 +438,12 @@ def train_step(
     active_l2_loss_val = jnp.where(
         denoiser_prob_arr > 0.0, l2_loss_val / denoiser_prob_arr, jnp.zeros_like(l2_loss_val),
     )
+    active_l2_all_loss_val = jnp.where(
+        denoiser_prob_arr > 0.0, l2_all_loss_val / denoiser_prob_arr, jnp.zeros_like(l2_all_loss_val),
+    )
+    active_l2_next_loss_val = jnp.where(
+        denoiser_prob_arr > 0.0, l2_next_loss_val / denoiser_prob_arr, jnp.zeros_like(l2_next_loss_val),
+    )
     metrics = {
         "loss": loss,
         "l2_loss": active_l2_loss_val,
@@ -375,5 +468,17 @@ def train_step(
             jnp.mean((k_vals >= 7.5) & (k_vals < 31.5)), axis_name="batch",
         )
         metrics["frac_k_32_plus"] = jax.lax.pmean(jnp.mean(k_vals >= 31.5), axis_name="batch")
+
+        # Next-committed-block-weighted flow loss diagnostics (only when the option is
+        # actually enabled -- see block_next_loss_weight above): raw components (l2_all_
+        # loss == the historical/comparable l2_loss metric, l2_next_loss == next-block-
+        # only loss) distinct from the weighted training objective itself (`loss`), plus
+        # token counts so the next-block subset size is independently checkable.
+        if use_next_block_weight:
+            metrics["block_next_loss_weight"] = jnp.asarray(lam, dtype=jnp.float32)
+            metrics["l2_all_loss"] = active_l2_all_loss_val
+            metrics["l2_next_loss"] = active_l2_next_loss_val
+            metrics["active_token_count"] = jax.lax.pmean(loss_mask.sum(), axis_name="batch")
+            metrics["next_block_token_count"] = jax.lax.pmean(next_block_mask.sum(), axis_name="batch")
 
     return new_state, metrics

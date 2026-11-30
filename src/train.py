@@ -203,6 +203,65 @@ def _log_reproducibility_header(config):
     log_for_0("=" * 60)
 
 
+def _validate_block_next_loss_weight(config):
+    """Reject misconfigurations of the OWT-only opt-in next-committed-block-weighted
+    flow loss (config.block_next_loss_weight) before training starts, rather than
+    letting train_step.py silently no-op or crash deep in a pmap trace. A 0.0 value
+    (the default, every existing config) is always accepted without restriction --
+    this validation only engages once a run actually opts in.
+    """
+    lam = float(getattr(config, "block_next_loss_weight", 0.0))
+    if lam == 0.0:
+        return
+    if not (0.0 <= lam < 1.0):
+        raise ValueError(f"block_next_loss_weight must be in [0, 1), got {lam}")
+    if not config.use_block_revelation:
+        raise ValueError(
+            "block_next_loss_weight > 0 requires use_block_revelation=True "
+            "(no committed/active round boundary exists otherwise)"
+        )
+    if config.use_staggered_noise:
+        raise ValueError(
+            "block_next_loss_weight > 0 is incompatible with use_staggered_noise=True "
+            "(no discrete per-round committed/active boundary exists in that path)"
+        )
+    is_owt = "openwebtext" in (config.data_path or "").lower()
+    if not is_owt:
+        raise ValueError(
+            "block_next_loss_weight > 0 is OWT-only (data_path must contain "
+            f"'openwebtext'); got data_path={config.data_path!r}. This guard exists so "
+            "LM1B/WMT14/XSum configs can never accidentally pick up this option."
+        )
+
+
+def _validate_prefix_corrupt_prob(config):
+    """Reject misconfigurations of the OWT-only opt-in committed-prefix corruption
+    (config.prefix_corrupt_prob) before training starts. A 0.0 value (the default,
+    every existing config) is always accepted without restriction.
+    """
+    prob = float(getattr(config, "prefix_corrupt_prob", 0.0))
+    if prob == 0.0:
+        return
+    if not (0.0 <= prob <= 1.0):
+        raise ValueError(f"prefix_corrupt_prob must be in [0, 1], got {prob}")
+    if not config.use_block_revelation:
+        raise ValueError(
+            "prefix_corrupt_prob > 0 requires use_block_revelation=True "
+            "(no committed target prefix exists otherwise)"
+        )
+    if config.use_staggered_noise:
+        raise ValueError(
+            "prefix_corrupt_prob > 0 is incompatible with use_staggered_noise=True "
+            "(no discrete per-round committed/active boundary exists in that path)"
+        )
+    is_owt = "openwebtext" in (config.data_path or "").lower()
+    if not is_owt:
+        raise ValueError(
+            "prefix_corrupt_prob > 0 is OWT-only (data_path must contain "
+            f"'openwebtext'); got data_path={config.data_path!r}."
+        )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train ELF Diffusion Model (JAX).")
     parser.add_argument("--config", type=str, default=None, help="Path to a YAML config file to override defaults.")
@@ -217,6 +276,8 @@ def parse_args():
 # Main Training Loop
 # ============================================
 def run_training(config):
+    _validate_block_next_loss_weight(config)
+    _validate_prefix_corrupt_prob(config)
     _log_reproducibility_header(config)
 
     # Print configuration
@@ -292,6 +353,7 @@ def run_training(config):
     except TypeError:
         vocab_size = tokenizer.vocab_size
     log_for_0(f"Tokenizer vocab: CE head={vocab_size}")
+    config.vocab_size = vocab_size
     model = model_fn(
         text_encoder_dim=encoder_config.d_model, max_length=max_length,
         attn_drop=config.attn_dropout, proj_drop=config.proj_dropout,

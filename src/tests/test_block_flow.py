@@ -170,13 +170,19 @@ class _Config:
 
 
 def _run_train_step(use_block_revelation, seed=0, use_staggered_noise=False, return_state=False,
-                     decoder_prob=None, num_steps=1):
+                     decoder_prob=None, num_steps=1, block_next_loss_weight=None,
+                     prefix_corrupt_prob=None):
     vocab_size, d_model, seq_len, cond_len, batch_size = 37, 8, 20, 6, 4
     config = _Config()
     config.use_block_revelation = use_block_revelation
     config.use_staggered_noise = use_staggered_noise
+    config.vocab_size = vocab_size
     if decoder_prob is not None:
         config.decoder_prob = decoder_prob
+    if block_next_loss_weight is not None:
+        config.block_next_loss_weight = block_next_loss_weight
+    if prefix_corrupt_prob is not None:
+        config.prefix_corrupt_prob = prefix_corrupt_prob
 
     rng = jax.random.PRNGKey(seed)
     rng, init_rng, dropout_rng, data_rng, enc_rng = jax.random.split(rng, 5)

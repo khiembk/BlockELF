@@ -74,6 +74,24 @@ def sample_block_round(rng, cond_seq_mask, attention_mask, block_size: int, rho:
     return committed_mask, active_mask, boundary
 
 
+def next_block_mask_from_boundary(active_mask, boundary, block_size: int):
+    """(B, S) subset of `active_mask`: active positions in [boundary, boundary +
+    block_size) -- i.e. the committed-NEXT target block once this round's commit
+    actually lands. Always a strict subset of `active_mask` (never beyond it, never
+    includes committed/source/padding positions, which `active_mask` already
+    excludes), and contains at most `block_size` positions per example. Pure function
+    of `sample_block_round`'s own outputs -- no new randomness, no model/params
+    dependency. Used by the OWT-only opt-in `block_next_loss_weight` training option
+    (see train_step.py and configs.config.Config.block_next_loss_weight) and reusable
+    as a plain diagnostic (next_block_token_count) independent of whether that option
+    is actually enabled.
+    """
+    seq_len = active_mask.shape[1]
+    positions = jnp.arange(seq_len, dtype=jnp.float32)[None, :]
+    in_next_block = (positions >= boundary[:, None]) & (positions < boundary[:, None] + block_size)
+    return ((active_mask > 0) & in_next_block).astype(active_mask.dtype)
+
+
 def _staggered_bk(desired_block_size: float, length: float, max_block_size: float = None):
     """(b, k) schedule-shape parameters, ported exactly from the reference `setdlms`
     repo's `StaggeredNoise.init_schedule` (src/noise_schedule/noise_schedules.py),

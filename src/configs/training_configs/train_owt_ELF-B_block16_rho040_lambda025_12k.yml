@@ -1,0 +1,76 @@
+# Commit-aware loss ablation B: rho=0.4 (fixed, unchanged from T1c), lambda=0.25
+# (block_next_loss_weight) for 12,000 steps, weight-only warm-started from T1c's own
+# final checkpoint (elf_b-owt-block16-t1c-92k/checkpoint_92000, 92k steps of
+# rho=0.4/lambda=0) -- NOT the original pretrained ELF checkpoint, and NOT a full
+# `resume` (fresh step=0/epoch=0/optimizer state, per train.py's warm_start_checkpoint
+# semantics; see docs/owt_rho_finding.md and train.py's provenance log for warm-start
+# vs resume details). Tests whether up-weighting the next-committed-block's flow loss
+# (L_flow = 0.75*L_all + 0.25*L_next) further reduces repetition collapse beyond what
+# rho=0.4 alone achieved. Checkpoints saved every ~4000 steps for periodic offline
+# evaluation (PPL/entropy/seq-rep-4/MAUVE), eval_freq disabled (offline eval instead).
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.4  # fixed, same as T1c -- only lambda differs in this ablation
+block_next_loss_weight: 0.25  # commit-aware loss ablation B
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 12  # halved from 24: this ablation runs on A40 (46GB) not H100 (80GB) --
+                       # the original batch OOM'd here (RESOURCE_EXHAUSTED at ~41GB alloc).
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 12000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # ~every 4000 steps (4000/405716)
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-rho040-lambda025-12k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1c-92k/checkpoint_92000"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-rho040-lambda025-12k
+
+seed: 42
