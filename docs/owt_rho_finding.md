@@ -14,6 +14,16 @@ mode itself (the model locking onto a short phrase template and cycling it with
 cosmetic word swaps) is qualitatively unchanged by rho; rho only changes how often a
 given generation falls into it.
 
+**Update (two follow-up experiments, §7-§8):** a next-block-weighted flow loss
+(lambda) was tried on top of rho=0.4 and made things worse — a genuine null/negative
+result, evidence that "more fine-tuning steps" drives collapse independent of lambda.
+A committed-prefix corruption option (targeting the actual train/inference exposure-bias
+mismatch directly) was tried next and is the first intervention so far that measurably
+reduces the *frequency* of severe per-sample collapse at a matched step count and base
+checkpoint — though it does not clearly improve, and by one metric (MAUVE) slightly
+hurts, overall distributional quality. See §7-§8 for the full data and an honest,
+metric-by-metric verdict.
+
 ---
 
 ## 1. Recap: what rho does and why
@@ -206,3 +216,172 @@ rather than a fix to the root architectural/training cause.
   would tighten this comparison.
 - MAUVE should always be computed at N≥1000 going forward in this project; any
   cheaper N=80-200 training-time MAUVE trajectory is directional only.
+
+---
+
+## 7. Commit-aware loss (lambda): a null/negative result
+
+Motivated by the hypothesis that the *next committed block* specifically deserves
+extra supervision weight (it's what actually gets committed and conditioned on next),
+`block_next_loss_weight` (lambda) was implemented: `L_flow = (1-lambda)*L_all +
+lambda*L_next`, where `L_next` restricts the same per-token flow-matching losses to
+the next committed block (active positions in `[boundary, boundary+block_size)`).
+lambda=0.0 is bit-exact with history; full implementation detail and test coverage are
+in `train_step.py`/`tests/test_block_next_loss_weight.py`.
+
+Two 12k-step continuations from T1c's own final checkpoint
+(`elf_b-owt-block16-t1c-92k/checkpoint_92000`, rho=0.4 fixed, weight-only warm-start,
+fresh optimizer state) were run: lambda=0.25 and lambda=0.5.
+
+| metric | T1c base (step 92000) | lambda=0.25 (+12k steps) | lambda=0.5 (+12k steps, N=100 only) |
+|---|---|---|---|
+| Gen. PPL | 14.66 | 12.89 | 16.09 |
+| Mean entropy | 4.666 | 4.581 | 4.78 (N=100) |
+| seq-rep-4 | 0.2352 | **0.2720** | 0.218 (N=100) |
+| looping (>0.5) | 10.7% | **15.9%** | 8.0% (N=100) |
+| MAUVE | 0.588 | **0.449** | 0.841 (N=100, unreliable) |
+
+(lambda=0.5's own N=1000 confirmation was never run — the experiment was superseded by
+a pivot to committed-prefix corruption, see §8, before it could be queued. Its N=100
+numbers are directionally informative but not load-bearing.)
+
+**At the one reliable (N=1000) comparison point, lambda=0.25 made every repetition
+metric *worse* than the base checkpoint it continued from**: seq-rep-4 up, looping
+fraction up (+5.2 points), MAUVE down. lambda=0.5's N=100 numbers look better than
+lambda=0.25's, which is itself suspicious (if lambda were doing something
+monotonically beneficial, 0.5 should not casually reverse 0.25's regression) — the
+simplest explanation that fits both runs is that **continuing training for 12k more
+steps past an already-collapsing checkpoint drives collapse forward regardless of
+lambda**, and whatever lambda itself is doing is small/noisy by comparison. This is a
+genuine null/negative result: the next-committed-block is not the right place to add
+training signal, at least not via this loss-reweighting mechanism. Not a wasted
+experiment — it redirected effort toward committed-prefix corruption (§8), which
+targets a different, more directly-hypothesized mechanism.
+
+---
+
+## 8. Committed-prefix corruption: a partial, metric-dependent win
+
+### Motivation
+
+Every mitigation so far (rho, lambda) operates on the training *objective* — which
+positions get weighted or supervised. None of them touch the actual hypothesized root
+cause: **training always teacher-forces the REAL committed target prefix, but at
+inference the committed prefix is self-generated** — once a repetition template starts,
+every subsequent commit reinforces it, and the model was never trained to recover from
+a bad committed prefix because it never saw one. This is a classic exposure-bias
+mismatch (scheduled-sampling-style problems in autoregressive generation), not a
+training-signal-weighting problem.
+
+`prefix_corrupt_prob` implements the most direct, cheapest version of a fix: with
+probability p, each **committed TARGET token id** (never source, never active) is
+replaced with a uniformly random vocab id *before* the frozen T5 encoder runs — a
+token-ID swap, not post-encoding embedding noise (these are different experiments).
+Carefully isolated so it only reaches the denoiser branch's conditioning — the decoder
+(CE) branch re-encodes a clean copy of the original ids and stays an unperturbed
+baseline, matching the same isolation discipline used for lambda. p=0.0 is bit-exact
+with history. Full implementation and 6-test coverage: `train_step.py`,
+`tests/test_prefix_corruption.py`.
+
+### T1e: rho=0.4 (fixed, matching T1c exactly) + prefix_corrupt_prob=0.15
+
+Fresh warm-start from the same pretrained checkpoint as T1b/T1c/T1d (NOT a continuation
+of T1c — a clean, isolated A/B: same rho, same step count, only prefix corruption
+added), 92,000 steps. Config:
+`train_owt_ELF-B_block16_t1e_rho040_prefixcorrupt_92k.yml`.
+
+| step | PPL | entropy | seq-rep-4 | looping>0.5 | MAUVE |
+|---|---|---|---|---|---|
+| 4000 | 77.39 | 5.481 | 0.028 | 0.0% | 0.707 |
+| 16000 | 48.42 | 5.342 | 0.031 | 0.0% | 0.963 |
+| 32000 | 33.83 | 5.171 | 0.056 | 0.0% | 0.953 |
+| 48000 | 26.90 | 5.034 | 0.079 | 0.0% | 0.854 |
+| 56000 | 22.99 | 4.976 | 0.107 | **0.0%** | 0.902 |
+| 64000 | 22.43 | 4.941 | 0.117 | 0.0% | 0.929 |
+| 68000 | 20.15 | 4.864 | 0.142 | 0.0% | 0.823 |
+| 76000 | 18.60 | 4.779 | 0.167 | **1.0%** ← onset | 0.681 |
+| 80000 | 16.81 | 4.705 | 0.179 | 3.0% | 0.804 |
+| 84000 | 17.18 | 4.766 | 0.182 | 2.0% | 0.969 |
+| 88000 | 15.21 | 4.674 | 0.220 | 8.1% | 0.894 |
+| **92000 (final)** | **14.47** | **4.670** | **0.226** | **9.1%** | 0.930 |
+
+### Matched-step comparison vs T1c (same rho, same step count, same warm-start)
+
+| step | T1e looping>0.5 | T1c looping>0.5 | note |
+|---|---|---|---|
+| 4000-48000 | 0.0% | 0.0% | identical, both quiet |
+| 56000 | **0.0%** | 2.0% | T1c's onset point; T1e still quiet |
+| 84000 | 2.0% (N=100) | 3.0% (N=100) | close at N=100 |
+| 92000 (final) | 9.1% (N=100) | 9.1% (N=100) | **looks identical at N=100** |
+
+Repetition onset is delayed from step ~56000 (T1c) to step ~76000 (T1e) — about 20,000
+steps later, a bigger delay than rho=0.25→0.4's own ~12,000-step delay (§2). At N=100,
+the final checkpoints look like they fully converge (9.1% both) — but N=100 is not
+reliable enough to trust that apparent convergence (§4), so both final checkpoints
+(step 84000 and 92000) were re-evaluated at N=1000:
+
+| metric | T1e @ 92000 (N=1000) | T1c @ 92000 (N=1000) | winner |
+|---|---|---|---|
+| Gen. PPL | 13.47 | 14.66 | — |
+| Mean entropy | 4.611 | 4.666 | — |
+| seq-rep-4 | 0.246 | **0.235** | T1c (slightly) |
+| looping (>0.5) | **7.0%** | 10.7% | T1e (~35% relative reduction) |
+| MAUVE | 0.471 | **0.588** | T1c |
+
+| metric | T1e @ 84000 (N=1000) |
+|---|---|
+| Gen. PPL | 15.26 |
+| Mean entropy | 4.691 |
+| seq-rep-4 | 0.210 |
+| looping (>0.5) | 4.5% |
+| MAUVE | 0.479 |
+
+**The N=100 "identical final looping" was itself noise.** At the reliable N=1000, T1e's
+final checkpoint genuinely still has ~35% fewer severely-looping samples than T1c's —
+the benefit does not fully evaporate by the end of the fixed 92k-step budget, contrary
+to what the N=100 numbers alone suggested. That said, this is not a clean win: seq-rep-4
+(average repetition tendency across ALL samples, not just the severely-looping ones) is
+essentially a wash, slightly worse for T1e, and **MAUVE at N=1000 favors T1c, not T1e**
+(0.588 vs 0.471) — the opposite of what the (unreliable) N=100 MAUVE numbers showed
+(0.930 vs 0.953, i.e. looked close either way). By the population-level distributional
+metric, T1c's final checkpoint is arguably closer to real text than T1e's, even though
+T1e has measurably fewer individual severely-collapsed samples.
+
+### Verdict
+
+Committed-prefix corruption is the **first intervention in this whole investigation
+that delays onset AND reduces final severe-collapse frequency at a matched step count
+and warm-start, confirmed at N=1000** — a materially different, more positive result
+than lambda's null/negative one. But it is a **partial, metric-dependent** win, not an
+unambiguous fix: it reduces how often the worst failure mode (severe per-sample
+looping) occurs, without clearly improving — and by MAUVE's reading, slightly
+worsening — the overall distributional quality of the generated text. This is
+consistent with the mechanism being real (training the model to be more robust to a
+degraded committed prefix) but only partial (p=0.15 corrupts a minority of committed
+positions; it does not address every way the self-generated-prefix mismatch can
+manifest, and it does not change the underlying degenerate-attractor failure mode
+itself — see §5's qualitative description, which still applies to the samples that do
+collapse here).
+
+### Open questions / next steps
+
+- Try a higher `prefix_corrupt_prob` (e.g. 0.3) to see if the onset-delay and
+  looping-reduction effects scale, or whether — like rho — there's a point of
+  diminishing or even reversing returns (over-corrupting the committed prefix could
+  itself degrade the conditioning signal the model relies on).
+- Extend T1e past 92k steps to see whether the ~20,000-step delay is a fixed offset
+  (collapse eventually reaches the same severity, just later) or a genuinely slower
+  asymptotic rate (collapse plateaus at a lower ceiling). The current data (final
+  looping lower at N=1000, but seq-rep-4/MAUVE not clearly better) doesn't yet
+  distinguish these.
+- Investigate the seq-rep-4/MAUVE vs looping divergence directly — why does reducing
+  severe per-sample collapse not also improve the population-level distributional
+  metric? Possible explanation: prefix corruption may be trading severe loops for a
+  more diffuse, lower-amplitude repetitiveness spread across more samples (lower
+  seq-rep-4 variance, similar mean) — worth checking the full seq-rep-4 distribution,
+  not just the mean and the >0.5 threshold fraction.
+- A combined rho=0.4 + prefix-corruption run was NOT separately ablated against a
+  rho=0.4-only run at a different (non-T1c) base — T1e's "A/B" is clean (identical rho,
+  step count, warm-start) but there is only one seed/run per arm; a replicate at a
+  different seed would strengthen confidence that the observed looping-fraction gap is
+  a real effect and not a single-run fluctuation.
