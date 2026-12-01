@@ -26,13 +26,17 @@ Covers:
 import json
 import os
 import sys
+import tempfile
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.mauve_eval_utils import (
-    build_provenance_report, duplicate_fraction, library_versions,
-    sample_reference_texts, text_length_stats, validate_reference_split_args,
+    build_provenance_report, build_reference_manifest, build_reference_pool,
+    dataset_fingerprint, decode_reference_rows, duplicate_fraction, file_checksum,
+    library_versions, load_reference_manifest, nested_subset, sample_reference_texts,
+    save_reference_manifest, text_length_stats, validate_reference_manifest,
+    validate_reference_split_args,
 )
 from utils.metrics_utils import compute_mauve
 
@@ -241,6 +245,196 @@ def test_provenance_report_contains_required_fields():
           "empty/duplicate rates, protocol, library versions), and is JSON-serializable")
 
 
+def test_build_reference_pool_gives_true_nested_subsets_across_n():
+    """The actual bug this fixes: random.Random(seed).sample(range(L), n) independently
+    called for n=100 vs n=1000 (the OLD per-call sample_reference_texts pattern) is NOT
+    guaranteed prefix-stable -- the n=100 selection can differ in composition, not just
+    be a subset, from the n=1000 selection. build_reference_pool + nested_subset must
+    guarantee TRUE nesting: the first 100 texts/indices of a 1000-pool are IDENTICAL,
+    in the same order, to a pool built directly at max_n=100."""
+    rows = [{"input_ids": [i, i + 1000], "sequence_length": 2} for i in range(5000)]
+    ds = _FakeDataset(rows)
+    tok = _FakeTokenizer()
+
+    pool_1000_texts, pool_1000_idx = build_reference_pool(ds, tok, max_n=1000, reference_seed=99)
+    pool_100_texts, pool_100_idx = build_reference_pool(ds, tok, max_n=100, reference_seed=99)
+
+    nested_texts, nested_idx = nested_subset(pool_1000_texts, pool_1000_idx, 100)
+    assert nested_idx == pool_100_idx, (
+        "the first 100 indices of the 1000-pool must exactly match a pool built "
+        "directly at max_n=100 with the same reference_seed -- true nesting"
+    )
+    assert nested_texts == pool_100_texts
+    assert len(set(pool_1000_idx)) == 1000, "pool indices must be distinct (no repeats)"
+
+    # Requesting a nested subset bigger than the pool must raise, not silently
+    # truncate to whatever's available.
+    try:
+        nested_subset(pool_100_texts, pool_100_idx, 500)
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised, "nested_subset must raise when n exceeds the pool size, not silently return fewer"
+    print("[OK] build_reference_pool + nested_subset: true nesting across N (unlike "
+          "independent random.Random(seed).sample(range(L), n) calls per N), raises "
+          "rather than silently truncating when a requested subset exceeds the pool")
+
+
+def test_reference_manifest_round_trip_and_validation():
+    rows = [{"input_ids": [i], "sequence_length": 1} for i in range(200)]
+    ds = _FakeDataset(rows)
+    tok = _FakeTokenizer()
+    texts, indices = build_reference_pool(ds, tok, max_n=50, reference_seed=5)
+    fp = dataset_fingerprint(ds)
+
+    manifest = build_reference_manifest(
+        dataset_identifier="fake/dataset", split_label="train", tokenizer_name="t5-small",
+        max_n=50, reference_seed=5, indices=indices, dataset_fingerprint_value=fp,
+    )
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "manifest.json")
+        save_reference_manifest(path, manifest)
+        loaded = load_reference_manifest(path)
+    assert loaded == manifest
+    assert decode_reference_rows(ds, tok, loaded["indices"]) == texts
+
+    # Matching protocol: must NOT raise.
+    validate_reference_manifest(
+        loaded, dataset_identifier="fake/dataset", split_label="train",
+        tokenizer_name="t5-small", reference_seed=5, min_n=50, dataset_fingerprint_value=fp,
+    )
+
+    # Any mismatched field must raise, not silently proceed.
+    for bad_kwargs, label in [
+        (dict(dataset_identifier="other/dataset"), "dataset_identifier"),
+        (dict(split_label="validation"), "split_label"),
+        (dict(tokenizer_name="gpt2"), "tokenizer_name"),
+        (dict(reference_seed=6), "reference_seed"),
+        (dict(min_n=51), "min_n (not enough rows)"),
+        (dict(dataset_fingerprint_value="deadbeef"), "dataset_fingerprint"),
+    ]:
+        base = dict(
+            dataset_identifier="fake/dataset", split_label="train", tokenizer_name="t5-small",
+            reference_seed=5, min_n=50, dataset_fingerprint_value=fp,
+        )
+        base.update(bad_kwargs)
+        try:
+            validate_reference_manifest(loaded, **base)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, f"mismatched {label} must raise, not be silently accepted"
+    print("[OK] reference manifest: round-trips through save/load intact, validates "
+          "matching protocol silently, raises on any mismatched field (dataset "
+          "identifier/split/tokenizer/seed/size/fingerprint)")
+
+
+def test_dataset_fingerprint_detects_content_change():
+    rows_a = [{"input_ids": [1, 2, 3]} for _ in range(10)]
+    rows_b = [{"input_ids": [9, 9, 9]} for _ in range(10)]
+    ds_a, ds_b = _FakeDataset(rows_a), _FakeDataset(rows_b)
+    assert dataset_fingerprint(ds_a) == dataset_fingerprint(ds_a), "same dataset must fingerprint identically"
+    assert dataset_fingerprint(ds_a) != dataset_fingerprint(ds_b), (
+        "datasets with different row content (same length) should (overwhelmingly "
+        "likely) fingerprint differently"
+    )
+    print("[OK] dataset_fingerprint: stable for the same dataset, differs for different content")
+
+
+def test_file_checksum_detects_content_change():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "f.txt")
+        with open(path, "w") as f:
+            f.write("hello")
+        sum_a = file_checksum(path)
+        with open(path, "w") as f:
+            f.write("hello")
+        sum_b = file_checksum(path)
+        assert sum_a == sum_b, "identical content must give identical checksum"
+        with open(path, "w") as f:
+            f.write("hello world")
+        sum_c = file_checksum(path)
+        assert sum_c != sum_a, "different content must give a different checksum"
+    print("[OK] file_checksum: stable for identical content, differs when content changes")
+
+
+def test_build_provenance_report_reports_reference_seed_and_num_buckets():
+    report = build_provenance_report(
+        generated_path="/fake/gen.jsonl", generated_texts=["a", "b"],
+        reference_dataset_path="fake/ds", reference_texts=["c", "d"],
+        reference_indices=[0, 1], reference_split_label="test",
+        judge_tokenizer=_FakeJudgeTokenizer(), featurize_model_name="gpt2-large",
+        max_text_length=768, seed=42, mauve_score=0.5,
+    )
+    # Legacy call (no reference_seed given): reference_seed reported == mauve_seed,
+    # accurately reflecting that the legacy single-`--seed` path really did use the
+    # same value for both roles.
+    assert report["protocol"]["mauve_seed"] == 42
+    assert report["protocol"]["reference_seed"] == 42
+    assert report["protocol"]["num_buckets"] == "auto"
+
+    report2 = build_provenance_report(
+        generated_path="/fake/gen.jsonl", generated_texts=["a", "b"],
+        reference_dataset_path="fake/ds", reference_texts=["c", "d"],
+        reference_indices=[0, 1], reference_split_label="test",
+        judge_tokenizer=_FakeJudgeTokenizer(), featurize_model_name="gpt2-large",
+        max_text_length=768, seed=123, reference_seed=7, num_buckets=50, mauve_score=0.5,
+    )
+    assert report2["protocol"]["mauve_seed"] == 123
+    assert report2["protocol"]["reference_seed"] == 7, (
+        "independent reference_seed must be reported distinctly from mauve_seed when given"
+    )
+    assert report2["protocol"]["num_buckets"] == 50
+    json.dumps(report2)
+    print("[OK] build_provenance_report: reference_seed defaults to mauve_seed for the "
+          "legacy single-seed path, reports independently when given; num_buckets "
+          "reflects the actual value passed, not a hardcoded 'auto' string")
+
+
+def test_featurize_then_compute_from_features_matches_compute_mauve_direct():
+    """Equivalence check referenced in featurize_texts_for_mauve's docstring: scoring
+    via precomputed features must match scoring the same texts directly through
+    compute_mauve, within floating-point tolerance. Skipped if mauve isn't installed."""
+    try:
+        import mauve  # noqa: F401
+    except ImportError:
+        print("[SKIP] mauve not installed -- skipping feature-cache equivalence test")
+        return
+    from utils.metrics_utils import compute_mauve_from_features, featurize_texts_for_mauve
+
+    texts_p = [
+        "The quick brown fox jumps over the lazy dog near the river bank.",
+        "Scientists announced a new discovery in the field of astrophysics today.",
+        "The local bakery introduced a new recipe for sourdough bread this week.",
+        "A gentle breeze moved through the trees as the sun began to set.",
+        "The committee will meet next Tuesday to discuss the proposed budget.",
+    ] * 4
+    texts_q = [
+        "He spent the afternoon repairing the old wooden fence in the backyard.",
+        "The city council approved funding for three new public parks this year.",
+        "A sudden storm rolled in, forcing the outdoor concert to be postponed.",
+        "The chef prepared a seven-course meal using only locally sourced ingredients.",
+        "Volunteers gathered at dawn to clean up litter along the coastline.",
+    ] * 4
+
+    direct_score = compute_mauve(
+        generated_texts=texts_q, reference_texts=texts_p,
+        featurize_model_name="gpt2", max_text_length=256, device_id=-1, seed=42,
+    )
+
+    p_features = featurize_texts_for_mauve(texts_p, featurize_model_name="gpt2", max_text_length=256, device_id=-1)
+    q_features = featurize_texts_for_mauve(texts_q, featurize_model_name="gpt2", max_text_length=256, device_id=-1)
+    cached_score = compute_mauve_from_features(p_features, q_features, num_buckets="auto", seed=42)
+
+    assert abs(direct_score - cached_score) < 1e-6, (
+        f"feature-cached score ({cached_score}) must match direct compute_mauve "
+        f"score ({direct_score}) on the identical texts/seed/num_buckets"
+    )
+    print(f"[OK] featurize_texts_for_mauve + compute_mauve_from_features matches "
+          f"compute_mauve direct: {direct_score:.4f} == {cached_score:.4f}")
+
+
 def test_mauve_truncation_window_bias_regression():
     """Regression test for the measurement bug found and fixed in this session
     (compute_mauve's max_text_length default changed 1024 -> 768): mauve-text
@@ -353,6 +547,12 @@ if __name__ == "__main__":
     test_compute_mauve_raises_clear_error_when_mauve_not_installed()
     test_validate_reference_split_args()
     test_provenance_report_contains_required_fields()
+    test_build_reference_pool_gives_true_nested_subsets_across_n()
+    test_reference_manifest_round_trip_and_validation()
+    test_dataset_fingerprint_detects_content_change()
+    test_file_checksum_detects_content_change()
+    test_build_provenance_report_reports_reference_seed_and_num_buckets()
+    test_featurize_then_compute_from_features_matches_compute_mauve_direct()
     test_mauve_truncation_window_bias_regression()
     test_mauve_identical_distribution_smoke()
     print("\nAll MAUVE eval sanity tests passed.")

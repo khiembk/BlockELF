@@ -191,8 +191,9 @@ def train_step(
         # established "leave decoder branch untouched" isolation already used for
         # block_next_loss_weight, and the corruption feature's own requirement to
         # preserve decoder ground truth. Re-encode the ORIGINAL (uncorrupted) token
-        # ids specifically for decoder_z below; the denoiser branch keeps using the
-        # corrupted `x0` above -- that IS the exposure-bias experiment.
+        # ids specifically for decoder_z below; also reused (see
+        # `preserve_active_targets` below) as the clean flow-matching TARGET encoding
+        # when that fix is enabled.
         x0_decoder = encode_text(
             input_ids=batch["input_ids"],
             attention_mask=encoder_attention_mask,
@@ -204,13 +205,46 @@ def train_step(
     else:
         x0_decoder = x0
 
+    # OWT-only opt-in FIX for the target-isolation confound in prefix_corrupt_prob
+    # (config.prefix_corrupt_preserve_active_targets, see configs/config.py and
+    # docs/diagnosis.md section B / docs/prefix_corruption_isolation_results.md):
+    # without this fix, `x0` above (built from the corrupted encoder_input_ids) is
+    # used for BOTH (a) the denoiser's conditioning input AND (b) the flow-matching
+    # TARGET -- but because active queries attend to committed keys in the frozen T5
+    # encoder, corrupting committed-target token ids ALSO changes `x0` at ACTIVE
+    # positions, contaminating the very target the active region is trained to
+    # reconstruct, not just the context it's allowed to condition on. This fix
+    # separates them:
+    #   x0_target: what v_target is computed from -- ALWAYS the fully clean
+    #     `x0_decoder` re-encoding when this fix is on, so active-position FM
+    #     supervision is never touched by corruption, even indirectly.
+    #   x0_condition: what the denoiser's actual conditioning input (and all
+    #     self-conditioning/guidance x_tokens=) reflects -- clean everywhere EXCEPT
+    #     committed-TARGET positions, which keep the corrupted encoding (restored
+    #     into denoiser_z below AFTER noising, since add_noise would otherwise force
+    #     committed positions to x0_target's -- clean -- value there).
+    # Default (preserve_active_targets=False): x0_target == x0_condition == x0,
+    # bit-exact with the ORIGINAL (confounded) prefix_corrupt_prob behavior -- this
+    # is a NEW, separate opt-in, never a silent change to the existing behavior.
+    preserve_active_targets = (
+        prefix_corruption_applied
+        and bool(getattr(config, "prefix_corrupt_preserve_active_targets", False))
+    )
+    if preserve_active_targets:
+        committed_target_mask_3d = (committed_target_mask[:, :, None] > 0)
+        x0_target = x0_decoder
+        x0_condition = jnp.where(committed_target_mask_3d, x0, x0_decoder)
+    else:
+        x0_target = x0
+        x0_condition = x0
+
     t = sample_timesteps(
         t_rng, batch_size,
         P_mean=config.denoiser_p_mean, P_std=config.denoiser_p_std,
         time_schedule=config.time_schedule,
     )
 
-    noise = jax.random.normal(noise_rng, x0.shape, dtype=x0.dtype)
+    noise = jax.random.normal(noise_rng, x0_target.shape, dtype=x0_target.dtype)
 
     if config.use_block_revelation and config.use_staggered_noise:
         target_capacity = config.max_length - (config.max_input_length or 0)
@@ -223,12 +257,29 @@ def train_step(
     # unchanged throughout as the model's global prefix-token conditioning signal.
     t_phys = t_pos if t_pos is not None else t
 
-    denoiser_z = add_noise(x0, noise, t_phys, config, cond_seq_mask=clean_mask)
+    denoiser_z = add_noise(x0_target, noise, t_phys, config, cond_seq_mask=clean_mask)
+    if preserve_active_targets:
+        # Restore the CORRUPTED committed-context conditioning into the denoiser's
+        # actual input, AFTER noising -- add_noise's clean_mask override would
+        # otherwise force committed positions to x0_target's (clean) value here,
+        # silently undoing the whole point of corruption. Active positions are
+        # untouched (committed_target_mask is 0 there), so their noise/target stay
+        # exactly the clean-x0_target-derived values computed above.
+        denoiser_z = jnp.where(committed_target_mask_3d, x0_condition, denoiser_z)
 
     drop = batch["label_drop_mask"][:, None]
     if config.label_drop_prob > 0:
         denoiser_z = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(denoiser_z), denoiser_z)
-        x0 = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0), x0)
+        x0_target = jnp.where(drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0_target), x0_target)
+        if preserve_active_targets:
+            x0_condition = jnp.where(
+                drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0_condition), x0_condition,
+            )
+        else:
+            # Bit-exact with history: x0_condition is the SAME object as x0_target in
+            # this path (no corruption-target-isolation fix active), so reuse the
+            # already-dropped value instead of computing a redundant extra `where`.
+            x0_condition = x0_target
         x0_decoder = jnp.where(
             drop[:, :, None] & (cond_seq_mask > 0), jnp.zeros_like(x0_decoder), x0_decoder,
         )
@@ -247,12 +298,12 @@ def train_step(
     decoder_z = decoder_lambda_t * x0_decoder + (1 - decoder_lambda_t) * decoder_noise
 
     t_expanded = broadcast_t(t_phys, ndim=3)
-    v_target = (x0 - denoiser_z) / jnp.maximum(1 - t_expanded, t_eps)
+    v_target = (x0_target - denoiser_z) / jnp.maximum(1 - t_expanded, t_eps)
 
     if self_cond_prob > 0:
         use_self_cond_mask = (
             (jax.random.uniform(self_cond_mask_rng, (batch_size,)) < self_cond_prob)
-            .reshape(-1, 1, 1).astype(x0.dtype)
+            .reshape(-1, 1, 1).astype(x0_target.dtype)
         )
     else:
         use_self_cond_mask = None
@@ -366,7 +417,7 @@ def train_step(
             denoiser_input = get_z_input(
                 params, denoiser_z, denoiser_t,
                 self_cond_cfg_input=self_cond_cfg_scale,
-                x_tokens=x0,
+                x_tokens=x0_condition,
             )
             net_out, _ = state.apply_fn(
                 {"params": params}, denoiser_input, t,
@@ -380,7 +431,7 @@ def train_step(
             )
             v_pred, _ = net_out_to_v_x(net_out, denoiser_z, denoiser_t, t_eps)
             v_final_target = get_v_target(
-                params, denoiser_z, denoiser_t, base_v_target=v_target, x_tokens=x0,
+                params, denoiser_z, denoiser_t, base_v_target=v_target, x_tokens=x0_condition,
             )
             per_dim_loss = (v_pred - v_final_target) ** 2
             per_token_loss = jnp.mean(per_dim_loss, axis=-1)

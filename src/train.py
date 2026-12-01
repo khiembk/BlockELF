@@ -236,11 +236,20 @@ def _validate_block_next_loss_weight(config):
 
 def _validate_prefix_corrupt_prob(config):
     """Reject misconfigurations of the OWT-only opt-in committed-prefix corruption
-    (config.prefix_corrupt_prob) before training starts. A 0.0 value (the default,
-    every existing config) is always accepted without restriction.
+    (config.prefix_corrupt_prob) and its target-isolation fix
+    (config.prefix_corrupt_preserve_active_targets) before training starts. A 0.0
+    prefix_corrupt_prob (the default, every existing config) is always accepted
+    without restriction.
     """
     prob = float(getattr(config, "prefix_corrupt_prob", 0.0))
+    preserve_active_targets = bool(getattr(config, "prefix_corrupt_preserve_active_targets", False))
     if prob == 0.0:
+        if preserve_active_targets:
+            raise ValueError(
+                "prefix_corrupt_preserve_active_targets=True has no effect (and is "
+                "rejected rather than silently ignored) when prefix_corrupt_prob is "
+                "0.0 -- there is no committed-prefix corruption to isolate targets from."
+            )
         return
     if not (0.0 <= prob <= 1.0):
         raise ValueError(f"prefix_corrupt_prob must be in [0, 1], got {prob}")

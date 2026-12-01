@@ -101,12 +101,34 @@ class Config:
     # clean_mask, so denoiser_z==x0 there) -> self-conditioning's restore_cond (reads
     # x0, so corruption is NOT silently overwritten) -- the model's committed
     # conditioning genuinely reflects the corrupted tokens. decoder_targets (CE loss)
-    # and all active-position FM targets are read from the ORIGINAL uncorrupted
-    # batch["input_ids"], never the corrupted copy. Default 0.0 takes the exact
+    # are read from the ORIGINAL uncorrupted batch["input_ids"], never the corrupted
+    # copy. CORRECTION (docs/diagnosis.md section B, found during the MAUVE-audit
+    # follow-up task): the claim that "active-position FM targets are read from the
+    # original uncorrupted input_ids" is NOT actually true in this default
+    # (prefix_corrupt_preserve_active_targets=False) path -- active-position
+    # embeddings ARE indirectly affected by committed-target corruption, because
+    # active queries attend to committed keys in the frozen T5 encoder (confirmed
+    # empirically, see tests/test_prefix_corruption.py's own sensitivity test). This
+    # conflates "expose the denoiser's conditioning to a corrupted prefix" with "also
+    # corrupt the ground-truth target the active region is trained to reconstruct" --
+    # a real confound in the ORIGINAL (T1e) experiment. Default 0.0 takes the exact
     # original code path (same RNG consumption: the extra RNG split only happens
     # when this is > 0, see train_step.py). Requires `vocab_size` to be set (train.py
     # sets it automatically after loading the tokenizer).
     prefix_corrupt_prob: float = 0.0
+
+    # OWT-only opt-in FIX for the target-isolation confound above: when True (and only
+    # meaningful when prefix_corrupt_prob > 0), separates the flow-matching TARGET
+    # (always computed from a fully clean re-encoding of the original token ids, so
+    # active-position supervision is never contaminated by committed-prefix
+    # corruption, even indirectly via attention) from the denoiser's actual
+    # CONDITIONING input (which still genuinely reflects the corrupted committed
+    # context, restored into the noised latent at exactly the committed-target
+    # positions after noising). Default False preserves the exact ORIGINAL
+    # (confounded) prefix_corrupt_prob behavior unchanged -- this is a new, separate
+    # opt-in, not a silent behavior change to the existing T1e-style experiment. See
+    # train_step.py and docs/prefix_corruption_isolation_results.md.
+    prefix_corrupt_preserve_active_targets: bool = False
 
     # Vocabulary size, set automatically by train.py after loading the tokenizer (not
     # meant to be set directly in a YAML config). Only read by train_step.py when

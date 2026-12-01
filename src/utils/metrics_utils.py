@@ -29,7 +29,7 @@ def compute_bleu(hypotheses, references):
 
 
 def compute_mauve(generated_texts, reference_texts, featurize_model_name="gpt2-large",
-                   max_text_length=768, device_id=0, verbose=False, seed=25):
+                   max_text_length=768, device_id=0, verbose=False, seed=25, num_buckets="auto"):
     """MAUVE score (Pillutla et al. 2021) between a generated-text sample and a
     reference (real-text) sample of the same domain -- unlike BLEU/ROUGE, this needs
     no per-example alignment: it compares the two samples' distributions as a whole via
@@ -81,11 +81,72 @@ def compute_mauve(generated_texts, reference_texts, featurize_model_name="gpt2-l
     out = mauve.compute_mauve(
         p_text=reference_texts, q_text=generated_texts,
         featurize_model_name=featurize_model_name, max_text_length=max_text_length,
-        device_id=device_id, verbose=verbose, seed=seed,
+        device_id=device_id, verbose=verbose, seed=seed, num_buckets=num_buckets,
     )
     # `out.mauve` is the MAUVE scalar itself -- NOT `out.frontier_integral` (a
     # different, related-but-distinct quantity the same call also returns) and NOT a
     # rescaled (e.g. *100) value.
+    return out.mauve
+
+
+def featurize_texts_for_mauve(texts, featurize_model_name="gpt2-large", max_text_length=768,
+                               device_id=0, verbose=False):
+    """Compute MAUVE's own GPT-2 featurization for `texts`, as a standalone step
+    reusable across multiple `compute_mauve_from_features` calls (different
+    `num_buckets`/`seed`) WITHOUT re-running the expensive GPT-2-large forward pass
+    each time -- featurization itself doesn't depend on `num_buckets`/`seed` at all
+    (those only affect the downstream PCA/k-means clustering), so a sample-size or
+    clustering-seed sensitivity sweep over the SAME text should featurize once and
+    reuse the result, not once per (N, seed, num_buckets) combination.
+
+    Uses the installed `mauve` package's own internal `get_features_from_input`
+    (not reimplemented), so featurization semantics (tokenizer, truncation,
+    last-token-only representation) exactly match what `compute_mauve` would do
+    internally for the same texts/model/max_text_length -- confirmed equivalent by
+    `tests/test_mauve_eval.py::test_featurize_then_compute_from_features_matches_compute_mauve_direct`.
+
+    Returns a numpy array (one feature vector per input text); empty strings are
+    dropped by the `mauve` package itself before featurization (a library behavior,
+    not something this function adds -- see docs/diagnosis.md), so the returned array
+    may have FEWER rows than `len(texts)` if any are empty. Check `len(texts)` vs the
+    returned array's shape if you need to know whether that happened.
+    """
+    try:
+        from mauve.compute_mauve import get_features_from_input
+    except ImportError as e:
+        raise ImportError(
+            "featurize_texts_for_mauve() requires the optional 'mauve-text' package, "
+            "which is not installed in this environment. Install it with: "
+            "pip install mauve-text (see requirements-eval-mauve.txt)."
+        ) from e
+    return get_features_from_input(
+        features=None, tokenized_texts=None, texts=texts,
+        featurize_model_name=featurize_model_name, max_len=max_text_length,
+        device_id=device_id, name="corpus", batch_size=1, verbose=verbose,
+    )
+
+
+def compute_mauve_from_features(p_features, q_features, num_buckets="auto", seed=25, verbose=False):
+    """MAUVE score from PRECOMPUTED features (see `featurize_texts_for_mauve`) --
+    skips featurization entirely, so a sensitivity sweep over `num_buckets`/`seed` on
+    the SAME corpus can vary just those two cheaply, without paying GPT-2-large
+    featurization cost again per combination. `p_features`=reference(human),
+    `q_features`=generated(model) -- same orientation as `compute_mauve`'s
+    `p_text`/`q_text`; reversing these would silently compute a
+    technically-valid-but-backwards score, same risk as the text-based path.
+    """
+    try:
+        import mauve
+    except ImportError as e:
+        raise ImportError(
+            "compute_mauve_from_features() requires the optional 'mauve-text' package, "
+            "which is not installed in this environment. Install it with: "
+            "pip install mauve-text (see requirements-eval-mauve.txt)."
+        ) from e
+    out = mauve.compute_mauve(
+        p_features=p_features, q_features=q_features,
+        num_buckets=num_buckets, seed=seed, verbose=verbose,
+    )
     return out.mauve
 
 

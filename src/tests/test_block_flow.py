@@ -171,7 +171,8 @@ class _Config:
 
 def _run_train_step(use_block_revelation, seed=0, use_staggered_noise=False, return_state=False,
                      decoder_prob=None, num_steps=1, block_next_loss_weight=None,
-                     prefix_corrupt_prob=None):
+                     prefix_corrupt_prob=None, prefix_corrupt_preserve_active_targets=None,
+                     use_attentive_encoder=False):
     vocab_size, d_model, seq_len, cond_len, batch_size = 37, 8, 20, 6, 4
     config = _Config()
     config.use_block_revelation = use_block_revelation
@@ -183,11 +184,16 @@ def _run_train_step(use_block_revelation, seed=0, use_staggered_noise=False, ret
         config.block_next_loss_weight = block_next_loss_weight
     if prefix_corrupt_prob is not None:
         config.prefix_corrupt_prob = prefix_corrupt_prob
+    if prefix_corrupt_preserve_active_targets is not None:
+        config.prefix_corrupt_preserve_active_targets = prefix_corrupt_preserve_active_targets
 
     rng = jax.random.PRNGKey(seed)
     rng, init_rng, dropout_rng, data_rng, enc_rng = jax.random.split(rng, 5)
 
-    dummy_encoder = _make_dummy_encoder(vocab_size, d_model)
+    dummy_encoder = (
+        _make_attentive_dummy_encoder(vocab_size, d_model) if use_attentive_encoder
+        else _make_dummy_encoder(vocab_size, d_model)
+    )
     encoder_params = dummy_encoder.init(
         enc_rng, input_ids=jnp.zeros((1, seq_len), dtype=jnp.int32),
         attention_mask=jnp.ones((1, seq_len, seq_len)),
