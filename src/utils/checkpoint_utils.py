@@ -175,6 +175,26 @@ def find_latest_checkpoint(ckpt_dir: str, prefix: str = "checkpoint_"):
     return all_ckpts[-1] if all_ckpts else None
 
 
+def resolve_auto_resume(resume: Optional[str], output_dir: str, prefix: str = "checkpoint_"):
+    """Pure, directly-testable extraction of train.py's auto-resume decision: if
+    `resume` is already explicitly set (truthy), it's returned completely unchanged --
+    auto-detection never overrides an explicit choice. Otherwise, look for an existing
+    checkpoint already inside `output_dir`; if found, resume from there (the run is
+    being continued, e.g. after a preemption); if `output_dir` is empty/nonexistent
+    (a genuinely new/unique run), returns None -- no auto-resume, so a fresh config
+    pointed at a never-used output_dir can never silently pick up a DIFFERENT run's
+    checkpoints just because they happen to share a directory. Returns
+    (resolved_resume_path_or_None, auto_detected_checkpoint_path_or_None) -- the second
+    element is purely informational (e.g. for logging which specific checkpoint was found).
+    """
+    if resume:
+        return resume, None
+    auto_ckpt = find_latest_checkpoint(output_dir, prefix)
+    if auto_ckpt:
+        return output_dir, auto_ckpt
+    return None, None
+
+
 def _download_hf_checkpoint(checkpoint_path: str) -> Optional[str]:
     """Download an HF checkpoint snapshot and return the local checkpoint path."""
     hf_path = _split_hf_path(checkpoint_path, min_parts=2)

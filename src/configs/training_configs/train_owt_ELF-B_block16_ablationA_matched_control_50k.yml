@@ -1,0 +1,94 @@
+# Ablation A -- matched control. NOT YET RUN (authored, not launched -- requires
+# explicit user approval per the task's own invariant "Do not launch multi-hour GPU
+# training without the user's approval").
+#
+# Purpose: reproduce T1f's own early quality peak (T1f@40000: MAUVE=0.718,
+# seq_rep_4=0.069, loop>0.5=0.1%, the best measured checkpoint in this whole project)
+# within the SAME 50k-step pilot horizon and with dense (every 4000-step) checkpoint
+# retention, as the reference point every other ablation (B/C/D) is measured against.
+# Identical rho/corruption/target-isolation/LR/attention settings to T1f itself --
+# the only functional difference from T1f's own config is: shorter max_train_steps
+# (50k vs 80k, since the useful signal already lives in 0-50k), denser checkpoint
+# retention (checkpoint_keep=15 instead of the historical default 10, so the ~13
+# checkpoints saved every 4000 steps across this horizon all survive instead of only
+# the last 10), and a fresh, never-used output_dir (never overwrites T1f@40k or any
+# other existing run's checkpoints).
+#
+# "Use cached checkpoints when matched" (per the task spec): T1f's own checkpoints
+# 40000/44000/48000 are already a very close proxy for what this run's early region
+# would show (same rho/corruption/LR/attention, same warm start) -- if compute is
+# constrained, those N=1000-confirmed results can stand in for this config's own
+#0-48k region rather than re-running it from scratch. This config exists primarily so
+# B (low LR) and C (legacy train attention) each have a bit-exact-except-one-variable
+# partner trained under IDENTICAL conditions (same fresh warm start instance, same
+# unique seed/output dir/checkpoint density), not a proxy.
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5          # held fixed across A/B/C/D, matches T1f
+prefix_corrupt_prob: 0.15          # held fixed across A/B/C/D, matches T1f/T1e
+prefix_corrupt_preserve_active_targets: true  # held fixed across A/B/C/D (Phase 2 fix)
+block_train_legacy_attention: false  # current (role-aware) training attention -- A's control value
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001                          # unchanged -- same effective LR derivation as T1f (~4.6875e-4)
+lr_schedule: constant               # A's control value (matches T1f/T1c/T1e historically)
+lr_schedule_respect_max_train_steps: false  # irrelevant for "constant" -- explicit for clarity
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 50000              # shorter pilot horizon than T1f's 80k
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859   # ~every 4000 steps (4000/405716) -- same cadence/alignment as T1f
+checkpoint_keep: 15   # retain all ~13 periodic checkpoints across the 50k horizon (default 10 would prune the earliest)
+eval_freq: 999         # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false  # INFERENCE attention -- never changes, per invariant #3
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-ablationA-matched-control-50k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-ablationA-matched-control-50k
+
+seed: 42

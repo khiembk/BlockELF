@@ -120,7 +120,24 @@ def train_step(
             # committed) queries should not have their representation influenced by
             # this step's randomly-sampled active-region noise, which inference's
             # fresh re-encoding of only-ever-committed context can never replicate.
-            role_clean_mask = clean_mask[:, :, 0]
+            #
+            # OWT-only opt-in ablation (config.block_train_legacy_attention, see
+            # configs/config.py): when True, skip Fix C's role-aware restriction here
+            # entirely (role_clean_mask stays None), matching the exact fully-unmasked
+            # self-attention semantics the OWT INFERENCE path already defaults to
+            # (role_aware_uncond_attention=false) -- i.e. train legacy -> infer legacy,
+            # instead of the existing train role-aware -> infer legacy mismatch. This
+            # single assignment is sufficient: denoiser_attention_mask (below) and every
+            # state.apply_fn call in this file all read role_clean_mask from this one
+            # variable, so the fully-unmasked behavior propagates identically to the
+            # self-conditioning pre-pass, the main denoiser pass, and the self-cond-CFG
+            # auxiliary passes. Does NOT touch encoder_attention_mask/
+            # build_committed_context above (the frozen T5 encoder's own, separate,
+            # Fix A committed-context mask) or the decoder (CE) branch (which never
+            # reads role_clean_mask at all). Default False preserves the exact existing
+            # role-aware training behavior, bit-for-bit.
+            legacy_train_attention = bool(getattr(config, "block_train_legacy_attention", False))
+            role_clean_mask = None if legacy_train_attention else clean_mask[:, :, 0]
 
             if prefix_corrupt_prob > 0.0:
                 # Token-ID swap BEFORE the frozen T5 encoder runs (distinct from

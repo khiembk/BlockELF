@@ -1,0 +1,88 @@
+# ============================================================================
+# Ablation D -- COMBINED (B's low-LR cosine schedule + C's legacy training attention).
+#
+# *** DO NOT RUN until BOTH B and C have been independently evaluated and at least
+# *** one shows a real, measured improvement over A. This config is authored for
+# *** completeness per the task spec's own section 4 table, but combining two
+# *** unconfirmed individual changes risks an untestable interaction (if it helps,
+# *** which one caused it? if it doesn't, did they cancel each other out?). Per the
+# *** task spec: "Test interaction if individual changes help" -- not before.
+# ============================================================================
+#
+# NOT YET RUN (authored, not launched -- requires explicit user approval, and is
+# additionally GATED on B/C results per the above).
+#
+# Identical to Ablation A except BOTH: lr=5e-5/cosine/min_lr=5e-6/
+# lr_schedule_respect_max_train_steps=true (from B) AND
+# block_train_legacy_attention=true (from C).
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5          # held fixed across A/B/C/D, matches T1f
+prefix_corrupt_prob: 0.15          # held fixed across A/B/C/D, matches T1f/T1e
+prefix_corrupt_preserve_active_targets: true  # held fixed across A/B/C/D (Phase 2 fix)
+block_train_legacy_attention: true  # from C
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+lr: 5.0e-5                          # from B -- overrides blr-based derivation entirely
+lr_schedule: cosine
+min_lr: 5.0e-6
+lr_schedule_respect_max_train_steps: true  # REQUIRED for cosine to decay over max_train_steps, not the full epoch
+weight_decay: 0.0
+warmup_steps: 3000
+optimizer: muon
+max_train_steps: 50000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859   # ~every 4000 steps (4000/405716) -- same cadence/alignment as A/T1f
+checkpoint_keep: 15   # retain all ~13 periodic checkpoints across the 50k horizon
+eval_freq: 999         # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false  # INFERENCE attention -- never changes, per invariant #3
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-ablationD-combined-50k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-ablationD-combined-50k
+
+seed: 42

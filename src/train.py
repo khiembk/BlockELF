@@ -36,10 +36,11 @@ from modules.t5_encoder import get_encoder
 from utils.logging_utils import log_for_0
 from utils.checkpoint_utils import (
     save_checkpoint, load_encoder_checkpoint, load_checkpoint,
-    find_latest_checkpoint,
+    find_latest_checkpoint, resolve_auto_resume,
 )
 from utils.train_utils import (
     TrainState, prefetch_to_device, get_optimizer, create_learning_rate_fn,
+    compute_effective_train_microsteps,
 )
 from generation import run_generation
 from utils.generation_utils import _build_run_name
@@ -271,6 +272,55 @@ def _validate_prefix_corrupt_prob(config):
         )
 
 
+def _validate_block_train_legacy_attention(config):
+    """Reject misconfigurations of the OWT-only opt-in training-attention ablation
+    (config.block_train_legacy_attention) before training starts. False (the default,
+    every existing config) is always accepted without restriction -- this validation
+    only engages once a run actually opts in. Mirrors the same preconditions already
+    enforced for block_next_loss_weight/prefix_corrupt_prob (both OWT-only, both
+    requiring use_block_revelation=True and not use_staggered_noise), since this flag
+    touches the exact same role_clean_mask mechanism those features' validators guard.
+    """
+    if not bool(getattr(config, "block_train_legacy_attention", False)):
+        return
+    if not config.use_block_revelation:
+        raise ValueError(
+            "block_train_legacy_attention=True requires use_block_revelation=True "
+            "(no committed/active role split -- Fix C -- exists otherwise)"
+        )
+    if config.use_staggered_noise:
+        raise ValueError(
+            "block_train_legacy_attention=True is incompatible with "
+            "use_staggered_noise=True (no discrete per-round committed/active role "
+            "split exists in that path -- role_clean_mask is already always None there)"
+        )
+    is_owt = "openwebtext" in (config.data_path or "").lower()
+    if not is_owt:
+        raise ValueError(
+            "block_train_legacy_attention=True is OWT-only (data_path must contain "
+            f"'openwebtext'); got data_path={config.data_path!r}. This guard exists so "
+            "LM1B/WMT14/XSum configs can never accidentally pick up this option."
+        )
+
+
+def _validate_lr_schedule_horizon(config):
+    """Reject misconfigurations of the opt-in LR-schedule horizon fix
+    (config.lr_schedule_respect_max_train_steps) before training starts. False (the
+    default, every existing config) is always accepted without restriction -- this
+    validation only engages once a run actually opts in.
+    """
+    if not bool(getattr(config, "lr_schedule_respect_max_train_steps", False)):
+        return
+    if config.max_train_steps is None:
+        raise ValueError(
+            "lr_schedule_respect_max_train_steps=True has no effect (and is rejected "
+            "rather than silently ignored) when max_train_steps is unset -- there is "
+            "no explicit horizon to respect."
+        )
+    if config.max_train_steps <= 0:
+        raise ValueError(f"max_train_steps must be > 0, got {config.max_train_steps}")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train ELF Diffusion Model (JAX).")
     parser.add_argument("--config", type=str, default=None, help="Path to a YAML config file to override defaults.")
@@ -287,6 +337,8 @@ def parse_args():
 def run_training(config):
     _validate_block_next_loss_weight(config)
     _validate_prefix_corrupt_prob(config)
+    _validate_block_train_legacy_attention(config)
+    _validate_lr_schedule_horizon(config)
     _log_reproducibility_header(config)
 
     # Print configuration
@@ -405,7 +457,10 @@ def run_training(config):
         raise ValueError("Either global_batch_size or batch_size must be specified")
 
     steps_per_epoch = len(train_dataset) // total_batch_size
-    num_train_steps = steps_per_epoch * config.epochs
+    num_train_steps = compute_effective_train_microsteps(
+        steps_per_epoch, config.epochs, config.max_train_steps,
+        respect_max_train_steps=getattr(config, "lr_schedule_respect_max_train_steps", False),
+    )
     if config.warmup_steps >= 0:
         num_warmup_steps = config.warmup_steps
     elif config.warmup_epochs is not None:
@@ -448,11 +503,12 @@ def run_training(config):
     log_for_0(f"Total trainable parameters: {total_trainable:,}")
 
     # Auto-resume: if no explicit resume path, check output_dir for existing checkpoints
-    if not config.resume:
-        auto_ckpt = find_latest_checkpoint(config.output_dir)
-        if auto_ckpt:
-            config.resume = config.output_dir
-            log_for_0(f"Auto-resuming from {auto_ckpt}")
+    # (see utils.checkpoint_utils.resolve_auto_resume -- a genuinely new/unique
+    # output_dir, which every ablation config in this project uses, never auto-resumes;
+    # this only engages when continuing a run whose output_dir already has checkpoints).
+    config.resume, auto_ckpt = resolve_auto_resume(config.resume, config.output_dir)
+    if auto_ckpt:
+        log_for_0(f"Auto-resuming from {auto_ckpt}")
 
     # Warm-start: seed params/ema_params1 from a pretrained checkpoint (different
     # objective/run) as INITIALIZATION only -- step/epoch/opt_state stay fresh. Only
@@ -710,7 +766,10 @@ def run_training(config):
             if 0 < config.save_freq < 1:
                 progress = epoch + (global_step - epoch * steps_per_epoch) / steps_per_epoch
                 if progress - last_save_epoch >= config.save_freq:
-                    save_checkpoint(state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id)
+                    save_checkpoint(
+                        state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id,
+                        keep=getattr(config, "checkpoint_keep", 10),
+                    )
                     log_for_0(f"Saved checkpoint at epoch {progress:.2f} (step {global_step})")
                     last_save_epoch = progress
 
@@ -741,7 +800,10 @@ def run_training(config):
         state = jax_utils.replicate(jax_utils.unreplicate(state).replace(epoch=current_epoch))
 
         if config.save_freq >= 1 and current_epoch % config.save_freq == 0:
-            save_checkpoint(state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id)
+            save_checkpoint(
+                state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id,
+                keep=getattr(config, "checkpoint_keep", 10),
+            )
             log_for_0(f"Saved checkpoint at epoch {current_epoch} (step {global_step})")
 
         if config.eval_freq >= 1 and current_epoch % config.eval_freq == 0:
@@ -757,7 +819,10 @@ def run_training(config):
     log_for_0("\n" + "=" * 60)
     log_for_0("Final Generation")
     log_for_0("=" * 60)
-    save_checkpoint(state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id)
+    save_checkpoint(
+        state, config.output_dir, global_step, hf_repo_id=config.hf_repo_id,
+        keep=getattr(config, "checkpoint_keep", 10),
+    )
     log_for_0(f"Final checkpoint saved to {config.output_dir}")
     if config.use_wandb and jax.process_index() == 0:
         wandb.finish()

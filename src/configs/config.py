@@ -135,6 +135,30 @@ class Config:
     # prefix_corrupt_prob > 0 (to sample replacement token ids in-range).
     vocab_size: int = None
 
+    # OWT-only opt-in TRAINING ablation (NOT an inference change): when True, the
+    # denoiser's own self-attention during fixed-block training skips Fix C's
+    # role-aware restriction (train_step.py's `role_clean_mask = clean_mask[:, :, 0]`)
+    # and instead gets `role_clean_mask=None` -- the exact same attention_mask=None,
+    # fully-unmasked self-attention semantics the OWT INFERENCE path
+    # (utils.generation_utils.generate_block_uncond) already uses by default via
+    # `role_aware_uncond_attention: false`. Tests whether training/inference attention
+    # *mismatch* (train role-aware, infer legacy -- every existing OWT block-revelation
+    # checkpoint) contributes to the measured repetition-collapse-with-more-steps
+    # pattern, as a separate, controlled hypothesis -- NOT a claim that legacy training
+    # attention is better. Only meaningful for unconditional (cond_len=0) OWT fixed-
+    # block training: `use_block_revelation=True` and `use_staggered_noise=False`
+    # (staggered-noise training has no committed/active role split to disable in the
+    # first place, same precondition already used by prefix_corrupt_prob/
+    # block_next_loss_weight). Does NOT touch the frozen T5 encoder's
+    # `build_committed_context` committed-context mask (a completely separate
+    # mechanism, Fix A, preventing active-target leakage into the clean encoder
+    # embedding) -- that stays exactly as-is regardless of this flag. Does NOT touch
+    # `role_aware_uncond_attention` or any inference-time code path at all. Default
+    # False preserves the exact existing (role-aware) training behavior for every
+    # current config/checkpoint. See train_step.py and
+    # docs/owt_stage1_conservative_finetune_findings.md.
+    block_train_legacy_attention: bool = False
+
     # Staggered-noise training — a faithful port of SetDLM's StaggeredNoise schedule
     # (see utils/block_utils.compute_staggered_timesteps / _staggered_bk), only
     # meaningful when use_block_revelation is also True. Replaces the discrete
@@ -196,6 +220,16 @@ class Config:
     # through to the existing unconditional final save_checkpoint call) once
     # global_step reaches this value, rather than being killed mid-write.
     max_train_steps: int = None
+    # Opt-in: make the LR schedule's horizon respect max_train_steps (capped at the
+    # full steps_per_epoch*epochs horizon if max_train_steps is larger or unset) rather
+    # than always spanning the full epoch length regardless of max_train_steps. Default
+    # False preserves the historical behavior exactly (every existing config/checkpoint
+    # trained with the schedule spanning the full steps_per_epoch*epochs horizon,
+    # independent of max_train_steps) -- this only matters for a non-"constant"
+    # lr_schedule (e.g. "cosine") combined with an early-stopping max_train_steps pilot
+    # run; "constant" schedules are unaffected by horizon length either way. See
+    # utils.train_utils.compute_effective_train_microsteps.
+    lr_schedule_respect_max_train_steps: bool = False
     global_batch_size: int = 512
     lr: float = None
     blr: float = 5e-5
@@ -226,6 +260,18 @@ class Config:
     log_freq: int = 100
     eval_freq: int = 10
     save_freq: float = 100  # Can be fractional (e.g., 0.1 for saving every 0.1 epoch)
+    # How many periodic checkpoints save_checkpoint() retains before pruning the
+    # oldest (passed straight through to flax.training.checkpoints.
+    # save_checkpoint_multiprocess's own `keep` arg). Default 10 matches the historical
+    # hardcoded value (every existing config/checkpoint). Raise this for a pilot run
+    # with dense early checkpointing (e.g. every 2k-4k steps over a 40k-60k horizon)
+    # so early checkpoints survive to be evaluated -- otherwise only the last 10
+    # periodic checkpoints would remain once training reaches its later steps,
+    # regardless of how early the actual best one turns out to be (see
+    # docs/owt_stage1_conservative_finetune_findings.md). Does NOT affect the
+    # separate best/ tracker (train.py's _maybe_save_best), which always uses keep=1
+    # by design (a single best-so-far checkpoint, not periodic history).
+    checkpoint_keep: int = 10
 
     # Output
     output_dir: str = "./output_dir"

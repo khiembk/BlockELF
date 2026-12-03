@@ -172,6 +172,7 @@ class _Config:
 def _run_train_step(use_block_revelation, seed=0, use_staggered_noise=False, return_state=False,
                      decoder_prob=None, num_steps=1, block_next_loss_weight=None,
                      prefix_corrupt_prob=None, prefix_corrupt_preserve_active_targets=None,
+                     block_train_legacy_attention=None,
                      use_attentive_encoder=False):
     vocab_size, d_model, seq_len, cond_len, batch_size = 37, 8, 20, 6, 4
     config = _Config()
@@ -186,6 +187,8 @@ def _run_train_step(use_block_revelation, seed=0, use_staggered_noise=False, ret
         config.prefix_corrupt_prob = prefix_corrupt_prob
     if prefix_corrupt_preserve_active_targets is not None:
         config.prefix_corrupt_preserve_active_targets = prefix_corrupt_preserve_active_targets
+    if block_train_legacy_attention is not None:
+        config.block_train_legacy_attention = block_train_legacy_attention
 
     rng = jax.random.PRNGKey(seed)
     rng, init_rng, dropout_rng, data_rng, enc_rng = jax.random.split(rng, 5)
