@@ -1,0 +1,90 @@
+# T1f: block_round_zero_mix=0.5 (NEW rho, higher than T1c/T1e/T1d's 0.4/0.4/0.6 -- this
+# point has not been tested yet), plus prefix_corrupt_prob=0.15 (same magnitude as
+# T1e) WITH prefix_corrupt_preserve_active_targets=true -- the Phase 2 target-isolation
+# fix (see docs/prefix_corruption_isolation_results.md): the flow-matching TARGET is
+# always a clean re-encoding; only the denoiser's conditioning input (and
+# self-conditioning) sees the corrupted committed-target context. T1e (committed
+# 2026-11-30/12-01) trained with the OLD, confounded prefix_corrupt_prob behavior,
+# where committed-target corruption also silently contaminated the active-position
+# training target via encoder self-attention -- this run removes that confound.
+#
+# Warm-started FRESH from the same pretrained ELF-B-OWT checkpoint as T1b/T1c/T1d/T1e
+# (NOT a continuation of any of them). Targeting 80,000 steps (shorter than T1c/T1e's
+# 92,000) -- per docs/phase3_checkpoint_diagnostics.md, both T1c and T1e showed
+# monotonically worsening repetition/looping well before their final checkpoint
+# (T1e@84000 beat T1e@92000 on MAUVE and looping), so this run stops earlier and
+# relies on the existing ~every-4000-step checkpointing to pick a development
+# checkpoint from the trajectory rather than training to a fixed final step and
+# assuming it's best.
+#
+# This is simultaneously changing TWO things relative to T1e (rho 0.4->0.5, AND the
+# corruption-confound fix) -- so it is not a clean single-variable A/B against T1e.
+# It is, however, a clean comparison against a plain T1e-style warm start on the new
+# rho=0.5 point. If a clean fix-only A/B at rho=0.4 is wanted later, that needs a
+# separate run at block_round_zero_mix=0.4 with this same fix enabled.
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5  # NEW -- untested rho point (T1c/T1e used 0.4, T1d used 0.6)
+prefix_corrupt_prob: 0.15  # same magnitude as T1e
+prefix_corrupt_preserve_active_targets: true  # NEW -- Phase 2 target-isolation fix
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 80000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # ~every 4000 steps (4000/405716) -- same fraction as T1c/T1e
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1f-rho050-prefixcorrupt-fixed-80k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-t1f-rho050-prefixcorrupt-fixed-80k
+
+seed: 42
