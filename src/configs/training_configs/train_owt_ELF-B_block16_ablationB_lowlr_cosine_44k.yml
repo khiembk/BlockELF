@@ -1,0 +1,92 @@
+# Ablation B -- low LR, cosine decay to a low floor. 44k-step variant (user-requested
+# shorter horizon than the originally-authored 50k version; everything else identical
+# to train_owt_ELF-B_block16_ablationB_lowlr_cosine_50k.yml -- see that file's header
+# for the full rationale, reproduced in brief below).
+#
+# Tests whether conservative LR adaptation (small, explicit peak LR + cosine decay to
+# a low floor, instead of T1f's constant ~4.6875e-4) prevents or delays the
+# repetition-collapse-with-more-steps pattern seen in every trajectory measured so far
+# (T1c, T1e, T1f, owt_146k) -- the hypothesis being that a high constant LR keeps
+# pushing the model toward increasingly confident/low-entropy (hence more repetitive)
+# completions long after it has already reached a good quality region, where a
+# decaying LR might let training "settle" there instead.
+#
+# Identical to Ablation A except: explicit lr=5e-5 (bypasses blr-based derivation
+# entirely), lr_schedule=cosine, min_lr=5e-6, lr_schedule_respect_max_train_steps=true
+# (REQUIRED: without this, the cosine schedule would decay over the full ~405716-step
+# epoch horizon instead of this run's actual 44000-step max_train_steps -- see
+# utils.train_utils.compute_effective_train_microsteps /
+# docs/owt_stage1_conservative_finetune_findings.md), warmup_steps=3000.
+# block_train_legacy_attention stays False (same as A) -- this ablation isolates LR
+# schedule ONLY, not attention.
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5          # held fixed across A/B/C/D, matches T1f
+prefix_corrupt_prob: 0.15          # held fixed across A/B/C/D, matches T1f/T1e
+prefix_corrupt_preserve_active_targets: true  # held fixed across A/B/C/D (Phase 2 fix)
+block_train_legacy_attention: false  # unchanged from A -- this ablation is LR-only
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+lr: 5.0e-5                          # explicit -- overrides blr-based derivation entirely
+lr_schedule: cosine
+min_lr: 5.0e-6
+lr_schedule_respect_max_train_steps: true  # REQUIRED for cosine to decay over max_train_steps, not the full epoch
+weight_decay: 0.0
+warmup_steps: 3000
+optimizer: muon
+max_train_steps: 44000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859   # ~every 4000 steps (4000/405716) -- same cadence/alignment as A/T1f
+checkpoint_keep: 15   # retain all ~11 periodic checkpoints across the 44k horizon
+eval_freq: 999         # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false  # INFERENCE attention -- never changes, per invariant #3
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-ablationB-lowlr-cosine-44k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-ablationB-lowlr-cosine-44k
+
+seed: 42

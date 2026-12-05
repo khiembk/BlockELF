@@ -13,7 +13,7 @@ from utils.sampling_utils import (
     restore_cond, _ode_step, _sde_step, get_sampling_steps,
 )
 from utils.encoder_utils import encode_text
-from utils.block_utils import build_committed_context
+from utils.block_utils import build_committed_context, compute_active_block_id
 from utils.data_utils import get_pad_token_id
 from modules.t5_encoder import get_encoder
 
@@ -67,6 +67,7 @@ def _sample_step_for_scan(
     model_apply_fn, model_params, config, sampling_config: SamplingConfig,
     cfg_scale, self_cond_cfg_scale, cond_seq, cond_seq_mask, rng=None,
     attention_mask=None, role_clean_mask=None, cfg_source_mask=None,
+    role_active_block_id=None,
 ):
     """Create a scan-compatible step function.
 
@@ -76,6 +77,10 @@ def _sample_step_for_scan(
     attention_mask/role_clean_mask/cfg_source_mask: optional, see `_forward_sample`'s
     docstring in sampling_utils.py (conditional_gen_fix.md P0 Fix #1/#2). Default None
     preserves the original behavior for every existing caller.
+
+    role_active_block_id: optional OWT-only opt-in block-causal extension (see
+    `modules.model.ELF.__call__`'s docstring, configs/config.py's
+    `block_attention_mode`). Default None preserves the original behavior.
     """
     method = sampling_config.sampling_method
     base_kwargs = dict(
@@ -84,7 +89,7 @@ def _sample_step_for_scan(
         cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
         cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
         attention_mask=attention_mask, role_clean_mask=role_clean_mask,
-        cfg_source_mask=cfg_source_mask,
+        cfg_source_mask=cfg_source_mask, role_active_block_id=role_active_block_id,
     )
 
     if method == "sde":
@@ -122,12 +127,17 @@ def _generate_samples_single_batch(
     cond_seq: Array, cond_seq_mask: Array, config: Config, sampling_config: SamplingConfig,
     cfg_scale: float, self_cond_cfg_scale: float,
     attention_mask=None, role_clean_mask=None, cfg_source_mask=None,
+    role_active_block_id=None,
 ) -> Array:
     """Generate samples for a single batch (pmap-compatible, uses lax.scan).
 
     attention_mask/role_clean_mask/cfg_source_mask: optional, see `_forward_sample`'s
     docstring in sampling_utils.py (conditional_gen_fix.md P0 Fix #1/#2). Default None
     preserves the original behavior for every existing (unconditional/non-block) caller.
+
+    role_active_block_id: optional OWT-only opt-in block-causal extension (see
+    `modules.model.ELF.__call__`'s docstring, configs/config.py's
+    `block_attention_mode`). Default None preserves the original behavior.
     """
     method = sampling_config.sampling_method
     batch_size, max_length, d_model = z.shape
@@ -140,7 +150,7 @@ def _generate_samples_single_batch(
         cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
         cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
         attention_mask=attention_mask, role_clean_mask=role_clean_mask,
-        cfg_source_mask=cfg_source_mask,
+        cfg_source_mask=cfg_source_mask, role_active_block_id=role_active_block_id,
     )
 
     z = restore_cond(z, cond_seq, cond_seq_mask)
@@ -161,7 +171,10 @@ def _generate_samples_single_batch(
     return z
 
 
-def _dlm_decode_logits_batch(z, model_params, model_apply_fn, t_final_val, config, self_cond_cfg_scale):
+def _dlm_decode_logits_batch(
+    z, model_params, model_apply_fn, t_final_val, config, self_cond_cfg_scale,
+    attention_mask=None, role_clean_mask=None, role_active_block_id=None,
+):
     """Shared DLM-decoder-head forward pass; returns raw `decoder_logits` (not argmax)
     so callers can choose argmax (the default/legacy path, via `_dlm_decode_batch`
     below) or a sampling distribution (OWT-only opt-in, via `_sample_decoder_tokens`)
@@ -169,6 +182,13 @@ def _dlm_decode_logits_batch(z, model_params, model_apply_fn, t_final_val, confi
     is unchanged by this refactor -- it just now delegates here internally -- so every
     existing caller (`generate_block_cond`, `generate_block_uncond`'s greedy default,
     and the `jax.pmap`-wrapped `_make_pmap_pair` path) is unaffected.
+
+    attention_mask/role_clean_mask/role_active_block_id: optional, OWT-only opt-in
+    `block_attention_mode="block_causal_both"` (see configs/config.py and
+    docs/block_causal_attention_audit.md section 2) -- the ONLY mode that ever passes
+    anything here. Default None reproduces the exact original fully-unmasked decoder
+    forward, bit-for-bit, for every other mode/caller (this is the decoder path that
+    was previously unmasked unconditionally, in training and inference alike).
     """
     batch_size = z.shape[0]
     t_final = jnp.full((batch_size,), t_final_val, dtype=z.dtype)
@@ -182,17 +202,25 @@ def _dlm_decode_logits_batch(z, model_params, model_apply_fn, t_final_val, confi
         deterministic=True,
         self_cond_cfg_scale=self_cond_cfg_scale_batch,
         decoder_step_active=jnp.array(True),
+        attention_mask=attention_mask, role_clean_mask=role_clean_mask,
+        role_active_block_id=role_active_block_id,
     )
     return decoder_logits
 
 
-def _dlm_decode_batch(z, model_params, model_apply_fn, t_final_val, config, self_cond_cfg_scale):
+def _dlm_decode_batch(
+    z, model_params, model_apply_fn, t_final_val, config, self_cond_cfg_scale,
+    attention_mask=None, role_clean_mask=None, role_active_block_id=None,
+):
     """Decode z→tokens with the DLM decoder head (argmax). Default/legacy path for
     every caller; signature and behavior unchanged from before the
-    `_dlm_decode_logits_batch` refactor above."""
+    `_dlm_decode_logits_batch` refactor above (the new mask kwargs default to None,
+    i.e. no effect, unless a `block_causal_both` caller explicitly passes them)."""
     decoder_logits = _dlm_decode_logits_batch(
         z=z, model_params=model_params, model_apply_fn=model_apply_fn,
         t_final_val=t_final_val, config=config, self_cond_cfg_scale=self_cond_cfg_scale,
+        attention_mask=attention_mask, role_clean_mask=role_clean_mask,
+        role_active_block_id=role_active_block_id,
     )
     return jnp.argmax(decoder_logits, axis=-1)
 
@@ -547,6 +575,20 @@ def generate_block_uncond(
         and not config.use_staggered_noise
         and getattr(config, "role_aware_uncond_attention", True)
     )
+    # OWT-only opt-in true block-causal attention ablation (config.block_attention_mode,
+    # see configs/config.py and docs/block_causal_attention_audit.md). Independent of
+    # `role_aware_uncond_attention` above -- per the task spec, that flag's meaning is
+    # NOT repurposed; block_attention_mode is its own gate, and (when non-"legacy")
+    # forces the same committed/active role split `use_role_aware` would, regardless of
+    # `role_aware_uncond_attention`'s own value, since block-causal masking is defined
+    # as a refinement on top of that split.
+    block_attention_mode = getattr(config, "block_attention_mode", "legacy")
+    use_block_causal = (
+        config.use_block_revelation
+        and not config.use_staggered_noise
+        and block_attention_mode != "legacy"
+    )
+    apply_role_mask = use_role_aware or use_block_causal
     pad_token_id = get_pad_token_id(tokenizer, config.pad_token)
     eos_token_id = tokenizer.eos_token_id
     block_size = config.block_size
@@ -593,7 +635,8 @@ def generate_block_uncond(
             P_mean=config.denoiser_p_mean, P_std=config.denoiser_p_std,
         )
         extra_sampler_kwargs = {}
-        if use_role_aware:
+        decoder_mask_kwargs = {}
+        if apply_role_mask:
             # Every position in the unconditional canvas is either committed or active
             # -- unlike the conditional task's `target_capacity`, there's no separate
             # "beyond the real content" padding region here, so the validity mask is
@@ -605,6 +648,18 @@ def generate_block_uncond(
                 attention_mask=denoiser_valid_mask,
                 role_clean_mask=clean_mask,
             )
+            if use_block_causal:
+                active_mask = (~is_committed).astype(jnp.float32)
+                role_active_block_id = compute_active_block_id(
+                    active_mask, committed_len.astype(jnp.float32), block_size,
+                )
+                extra_sampler_kwargs["role_active_block_id"] = role_active_block_id
+                if block_attention_mode == "block_causal_both":
+                    decoder_mask_kwargs = dict(
+                        attention_mask=denoiser_valid_mask,
+                        role_clean_mask=clean_mask,
+                        role_active_block_id=role_active_block_id,
+                    )
         z_final = _generate_samples_single_batch(
             model_params=model_params, model_apply_fn=model_apply_fn, rng=rng,
             z=z0, t_steps=t_steps, cond_seq=cond_seq, cond_seq_mask=clean_mask,
@@ -615,10 +670,13 @@ def generate_block_uncond(
         if decoder_mode == "greedy":
             # Exact original path -- no extra rng split consumed, so this branch's RNG
             # stream (and therefore every subsequent round's noise/timestep sampling)
-            # is bit-for-bit identical to before decoder_mode existed.
+            # is bit-for-bit identical to before decoder_mode existed, UNLESS
+            # block_attention_mode="block_causal_both" (decoder_mask_kwargs non-empty),
+            # which changes the decoder's attention but still consumes no extra rng.
             predicted_ids = _dlm_decode_batch(
                 z=z_final, model_params=model_params, model_apply_fn=model_apply_fn,
                 t_final_val=t_steps[-1], config=config, self_cond_cfg_scale=self_cond_cfg_scale,
+                **decoder_mask_kwargs,
             )
         else:
             # OWT-only opt-in sampling. Restrict the categorical/top-p sort cost to
@@ -629,6 +687,7 @@ def generate_block_uncond(
             rng, decode_rng = jax.random.split(rng)
             decoder_logits = _dlm_decode_logits_batch(
                 z=z_final, model_params=model_params, model_apply_fn=model_apply_fn,
+                **decoder_mask_kwargs,
                 t_final_val=t_steps[-1], config=config, self_cond_cfg_scale=self_cond_cfg_scale,
             )
             window_start = round_idx * block_size

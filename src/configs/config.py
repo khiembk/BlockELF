@@ -159,6 +159,38 @@ class Config:
     # docs/owt_stage1_conservative_finetune_findings.md.
     block_train_legacy_attention: bool = False
 
+    # OWT-only opt-in true block-causal attention ablation (see
+    # utils.block_utils.compute_active_block_id/build_role_attention_mask,
+    # docs/block_causal_attention_audit.md, docs/block_causal_future_influence.md).
+    # Independent of, and orthogonal to, `block_train_legacy_attention` and
+    # `role_aware_uncond_attention` -- this flag is the single source of truth for
+    # whether the NEW active-to-active block-causal restriction is applied; the two
+    # older flags keep their exact existing meaning unchanged (see their own
+    # docstrings). Values:
+    #   "legacy" (default): no behavior change whatsoever -- every existing
+    #     config/checkpoint is bit-for-bit unaffected.
+    #   "block_causal_denoiser": the ELF denoiser's own self-attention (main
+    #     forward, self-conditioning pre-pass, self-cond-CFG passes) additionally
+    #     restricts active queries to active keys with block index <= their own
+    #     (on top of Fix C's existing clean/active split, which this requires --
+    #     see below). The DECODER (CE / token-choosing) forward pass is left
+    #     EXACTLY as before: unmasked, in both training and inference -- this is
+    #     deliberately an ablation of the denoiser only, NOT a claim that the
+    #     model's actual committed output becomes block-causal (it does not: the
+    #     decoder path remains a leakage path -- see the audit doc section 2).
+    #   "block_causal_both": same denoiser restriction as above, PLUS the decoder
+    #     forward pass (train_step.py's CE branch, and
+    #     utils.generation_utils._dlm_decode_logits_batch at inference) also
+    #     receives the same block-causal mask -- this is the only mode under which
+    #     the model's actual committed token choice is provably block-causal.
+    # Requires `use_block_revelation=True`, `use_staggered_noise=False` (no
+    # committed/active split to restrict otherwise), and
+    # `block_train_legacy_attention=False` (block-causal is a refinement ON TOP of
+    # Fix C's clean/active role mask; it is meaningless with that mask disabled) --
+    # validated in train.py. Does NOT touch WMT14/XSum (`generate_block_cond`) or
+    # any non-OWT-Stage-1 code path; those never set this field.
+    block_attention_mode: str = "legacy"
+
     # Staggered-noise training — a faithful port of SetDLM's StaggeredNoise schedule
     # (see utils/block_utils.compute_staggered_timesteps / _staggered_bk), only
     # meaningful when use_block_revelation is also True. Replaces the discrete

@@ -1,0 +1,100 @@
+# P2 Phase 2 matched-training architecture experiment, Arm A: legacy control.
+# See docs/block_causal_attention_audit.md / docs/block_causal_future_influence.md /
+# docs/block_causal_attention_deliverables.md for the full context. NOT YET LAUNCHED --
+# authored per the task spec's P2 requirement, awaiting explicit user go-ahead before
+# any GPU training starts.
+#
+# Arm A | Train denoiser: legacy | Train decoder: legacy | Inference denoiser: legacy
+#       | Inference decoder: legacy
+# (i.e. block_attention_mode="legacy" -- identical to every existing OWT
+# block-revelation checkpoint's actual behavior, including T1f's own training/
+# inference mismatch: Fix C's role-aware mask IS applied during training (role_
+# aware_uncond_attention only ever gates INFERENCE), and nothing additional is
+# applied to the decoder, ever.)
+#
+# This is a FRESH warm start (same pretrained ELF-B-OWT checkpoint as T1f and every
+# prior OWT run), NOT a continuation of T1f@40k -- required by the spec so Arms A/B/C
+# differ ONLY in block_attention_mode, with every other field (data pipeline, seed,
+# optimizer/LR/schedule, block_round_zero_mix, prefix_corrupt_prob, batch size, total
+# optimizer steps) held bit-for-bit identical to T1f's own config
+# (train_owt_ELF-B_block16_t1f_rho050_prefixcorrupt_fixed_80k.yml), except:
+#   - max_train_steps lowered 80000 -> 60000 (spec: "plan dense checkpoints around
+#     10k-60k (quality peaked ~40k previously, later checkpoints collapsed)" -- no
+#     reason to pay for steps past the range anything is expected to be chosen from).
+#   - checkpoint_keep added (16, was implicit default 10 in T1f -- at the same
+#     ~4000-step checkpoint spacing this produces 15 checkpoints across [4000,60000];
+#     keep=10 would silently prune the earliest ones, which fall inside the
+#     "10k-60k" range the spec asks to checkpoint densely across).
+#   - output_dir / wandb_run_name changed to this arm's own identifiers.
+# role_aware_uncond_attention stays false (OWT baseline, unchanged meaning, per the
+# spec's absolute constraint #2) -- it would be irrelevant here anyway since
+# block_attention_mode="legacy" never reads it for the new masking behavior.
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5
+prefix_corrupt_prob: 0.15
+prefix_corrupt_preserve_active_targets: true
+
+block_attention_mode: legacy  # Arm A -- explicit even though it's also the default
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 60000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # same fraction as T1f -- ~every 4000 steps
+checkpoint_keep: 16
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-armA-legacy-control-60k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-armA-legacy-control-60k
+
+seed: 42

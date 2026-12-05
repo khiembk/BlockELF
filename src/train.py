@@ -321,6 +321,44 @@ def _validate_lr_schedule_horizon(config):
         raise ValueError(f"max_train_steps must be > 0, got {config.max_train_steps}")
 
 
+def _validate_block_attention_mode(config):
+    """Reject misconfigurations of the OWT-only opt-in true block-causal attention
+    ablation (config.block_attention_mode) before training starts. "legacy" (the
+    default, every existing config) is always accepted without restriction -- this
+    validation only engages once a run actually opts in. See
+    docs/block_causal_attention_audit.md and configs/config.py's docstring.
+    """
+    mode = getattr(config, "block_attention_mode", "legacy")
+    valid_modes = ("legacy", "block_causal_denoiser", "block_causal_both")
+    if mode not in valid_modes:
+        raise ValueError(f"block_attention_mode must be one of {valid_modes}, got {mode!r}")
+    if mode == "legacy":
+        return
+    if not config.use_block_revelation:
+        raise ValueError(
+            f"block_attention_mode={mode!r} requires use_block_revelation=True "
+            "(no committed/active split -- Fix C -- exists otherwise)"
+        )
+    if config.use_staggered_noise:
+        raise ValueError(
+            f"block_attention_mode={mode!r} is incompatible with use_staggered_noise=True "
+            "(no discrete per-round committed/active role split exists in that path)"
+        )
+    if bool(getattr(config, "block_train_legacy_attention", False)):
+        raise ValueError(
+            f"block_attention_mode={mode!r} is incompatible with "
+            "block_train_legacy_attention=True -- block-causal masking is a refinement "
+            "on top of Fix C's clean/active role mask, which that flag disables entirely."
+        )
+    is_owt = "openwebtext" in (config.data_path or "").lower()
+    if not is_owt:
+        raise ValueError(
+            f"block_attention_mode={mode!r} is OWT-only (data_path must contain "
+            f"'openwebtext'); got data_path={config.data_path!r}. This guard exists so "
+            "LM1B/WMT14/XSum configs can never accidentally pick up this option."
+        )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train ELF Diffusion Model (JAX).")
     parser.add_argument("--config", type=str, default=None, help="Path to a YAML config file to override defaults.")
@@ -338,6 +376,7 @@ def run_training(config):
     _validate_block_next_loss_weight(config)
     _validate_prefix_corrupt_prob(config)
     _validate_block_train_legacy_attention(config)
+    _validate_block_attention_mode(config)
     _validate_lr_schedule_horizon(config)
     _log_reproducibility_header(config)
 

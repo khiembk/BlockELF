@@ -1,0 +1,91 @@
+# P2 Phase 2 matched-training architecture experiment, Arm B: block-causal DENOISER
+# ONLY. See docs/block_causal_attention_audit.md / docs/block_causal_future_influence.md
+# / docs/block_causal_attention_deliverables.md for the full context. NOT YET LAUNCHED
+# -- authored per the task spec's P2 requirement, awaiting explicit user go-ahead
+# before any GPU training starts.
+#
+# Arm B | Train denoiser: block-causal | Train decoder: legacy (unmasked)
+#       | Inference denoiser: block-causal | Inference decoder: legacy (unmasked)
+# (block_attention_mode="block_causal_denoiser": active queries restricted to active
+# keys in their own-or-earlier commit-round block, on top of Fix C's existing clean/
+# active split -- applied to the denoiser's main forward, self-conditioning pre-pass,
+# and self-cond-CFG passes, in BOTH training and inference. The decoder/CE path is
+# deliberately left completely unmasked, exactly as in Arm A -- this arm measures
+# whether restricting ONLY the denoiser helps, while the actual committed token choice
+# remains a potential leakage path, per docs/block_causal_attention_audit.md section 2.)
+#
+# Identical to Arm A (train_owt_ELF-B_block16_armA_legacy_control_60k.yml) in every
+# field EXCEPT block_attention_mode and output_dir/wandb_run_name -- see that file's
+# header comment for the full rationale on why every other field is held fixed
+# (fresh warm start from the same pretrained checkpoint, same seed/optimizer/LR/
+# schedule/block_round_zero_mix/prefix_corrupt_prob/batch size/total steps/
+# checkpoint density).
+
+data_path: "embedded-language-flows/openwebtext-t5"
+max_length: 1024
+pad_token: eos
+
+encoder_model_name: t5-small
+encoder_checkpoint: "embedded-language-flows/t5_small_encoder_jax/t5_small_encoder_jax.pkl"
+latent_mean: 0.0
+latent_std: 0.2
+
+model: ELF-B
+bottleneck_dim: 128
+num_time_tokens: 4
+num_self_cond_cfg_tokens: 4
+num_model_mode_tokens: 4
+
+denoiser_p_mean: -1.5
+denoiser_p_std: 0.8
+denoiser_noise_scale: 2.0
+t_eps: 0.05
+time_schedule: "logit_normal"
+
+use_block_revelation: true
+block_size: 16
+block_round_zero_mix: 0.5
+prefix_corrupt_prob: 0.15
+prefix_corrupt_preserve_active_targets: true
+
+block_attention_mode: block_causal_denoiser  # Arm B -- the ONLY field differing from Arm A
+
+decoder_prob: 0.2
+decoder_noise_scale: 5.0
+decoder_p_mean: 0.8
+decoder_p_std: 0.8
+
+self_cond_prob: 0.5
+
+epochs: 1
+global_batch_size: 24
+grad_accum_steps: 5
+blr: 0.001
+weight_decay: 0.0
+warmup_steps: 4000
+optimizer: muon
+max_train_steps: 60000
+
+ema_decay1: 0.9999
+
+sampling_configs_path: "configs/sampling_configs/uncond_sampling_configs_owt_gamma15.yml"
+num_samples: 100
+
+log_freq: 50
+save_freq: 0.009859  # same fraction as T1f/Arm A -- ~every 4000 steps
+checkpoint_keep: 16
+eval_freq: 999  # disabled -- offline eval done separately per checkpoint instead
+
+role_aware_uncond_attention: false
+
+output_dir: "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-armB-causal-denoiser-60k"
+hf_repo_id: null
+resume: null
+warm_start_checkpoint: "/home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/ELF-B-owt/checkpoint_0"
+
+use_wandb: false
+wandb_project: elf
+wandb_entity:
+wandb_run_name: elf_b-owt-block16-armB-causal-denoiser-60k
+
+seed: 42

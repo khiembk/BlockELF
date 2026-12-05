@@ -185,6 +185,76 @@ def compute_staggered_timesteps(t_global, cond_seq_mask, attention_mask, block_s
     return x ** k
 
 
+def compute_active_block_id(active_mask, boundary, block_size: int):
+    """(B, S) int32 block index for ACTIVE positions, in TARGET coordinates:
+    `floor((pos - boundary) / block_size)`. `-1` (sentinel, never a valid block id)
+    at every non-active position (committed target, source, padding) -- callers must
+    gate on their own committed/clean mask before reading this array, exactly as
+    `next_block_mask_from_boundary` already requires its caller to respect
+    `active_mask`. Block 0 is the NEXT block to be committed this round
+    (positions [boundary, boundary+block_size)); block 1 is the one after, etc. --
+    monotonically non-decreasing left-to-right, consistent with left-to-right
+    commit order, with NO upper bound (unlike `next_block_mask_from_boundary`,
+    which only ever isolates block 0). Used by the OWT-only opt-in
+    `block_attention_mode` option (configs.config.Config.block_attention_mode) to
+    build the active-to-active block-causal restriction
+    `build_role_attention_mask` needs -- see that function's docstring for the
+    full `allow(q,j)` rule this is one ingredient of. Pure function of
+    `sample_block_round`'s own `boundary` output (plus `active_mask`, itself pure);
+    no new randomness, no model/params dependency.
+    """
+    pos = jnp.arange(active_mask.shape[1], dtype=jnp.float32)[None, :]
+    block_id = jnp.floor((pos - boundary[:, None]) / block_size).astype(jnp.int32)
+    return jnp.where(active_mask > 0, block_id, jnp.int32(-1))
+
+
+def build_role_attention_mask(is_clean, active_block_id=None, xp=jnp):
+    """Pure (B, S, S) pairwise self-attention allow-mask over a single, already-
+    concatenated token axis (real content plus any prepended special tokens --
+    see `modules.model.ELF.__call__`'s `role_clean_mask`/`role_active_block_id`
+    docstring for how the two axes get stitched together before this is called).
+
+    `is_clean`: (B, S) bool -- 1 at committed (source + already-committed target)
+    positions AND at every prepended special token (time/self-cond-cfg/model-mode)
+    -- i.e. exactly Fix C's existing "clean" definition, generalized to also cover
+    this function's new special-token convention (see below).
+
+    `active_block_id`: optional (B, S) int32, meaningful ONLY where `is_clean` is
+    False (i.e. real active-target positions); value at every `is_clean` position
+    (including special tokens) is never read, so any sentinel works there as long
+    as the caller is consistent -- `compute_active_block_id`'s `-1` is the
+    convention used throughout this repo.
+
+    allow(q, j) = is_clean(q) ? is_clean(j)
+                              : is_clean(j) OR (active_block_id(j) <= active_block_id(q))
+
+    i.e.:
+      - clean query (committed target / source / special token): sees only clean
+        keys (Fix C's existing rule, unchanged) -- never sees active content at all,
+        so special tokens cannot relay active-region information to any later
+        clean/committed query (see docs/block_causal_attention_audit.md section 6).
+      - active query: sees every clean key (unchanged -- active always sees all
+        committed context) PLUS every active key whose block index is <= its own
+        (bidirectional within a block, causal across blocks -- this is the ONLY
+        new restriction relative to the pre-existing Fix C rule, which let every
+        active query see every other active key regardless of block).
+
+    `active_block_id=None` reproduces the EXACT original Fix C formula
+    (`where(is_clean_q, is_clean_k, ones)`), bit-for-bit -- every existing
+    `role_clean_mask`-using caller is therefore unaffected unless it explicitly
+    also passes `active_block_id`.
+    """
+    is_clean_q = is_clean[:, :, None]
+    is_clean_k = is_clean[:, None, :]
+    if active_block_id is None:
+        return jnp.where(is_clean_q, is_clean_k, jnp.ones_like(is_clean_k)).astype(xp.float32)
+    block_id_q = active_block_id[:, :, None]
+    block_id_k = active_block_id[:, None, :]
+    active_sees_active = block_id_k <= block_id_q
+    allow_as_active_query = is_clean_k | active_sees_active
+    return jnp.where(is_clean_q, is_clean_k, allow_as_active_query).astype(xp.float32)
+
+
 def build_committed_context(is_source, is_committed_target, is_valid, xp=jnp):
     """Build (encoder_attention_mask, attention_mask, clean_mask) for a fixed committed
     prefix, mirroring `encoder_utils.build_self_attn_cond_masks` but with "clean"

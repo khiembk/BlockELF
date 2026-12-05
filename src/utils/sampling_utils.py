@@ -137,18 +137,26 @@ def net_out_to_v_x(net_out, z, t, t_eps=5e-2):
 def _forward_sample_self_cond(
     model_apply_fn, model_params, z, t_batch, x_pred_prev, config,
     self_cond_cfg_scale, cond_seq, cond_seq_mask,
-    attention_mask=None, role_clean_mask=None,
+    attention_mask=None, role_clean_mask=None, role_active_block_id=None,
 ):
     """Forward pass with self-conditioning.
 
     attention_mask/role_clean_mask: optional denoiser self-attention masks (see
     `_forward_sample`'s docstring -- conditional_gen_fix.md P0 Fix #1). Default None
     preserves the original fully-unmasked behavior for every existing caller.
+
+    role_active_block_id: optional OWT-only opt-in block-causal extension (see
+    `modules.model.ELF.__call__`'s docstring and configs/config.py's
+    `block_attention_mode`). Ignored unless role_clean_mask is also set. Default
+    None preserves the original behavior for every existing caller.
     """
     t_eps = config.t_eps
     self_cond_prob = config.self_cond_prob
     _restore_vx = partial(restore_vx, cond_seq=cond_seq, cond_seq_mask=cond_seq_mask)
-    _model_kwargs = dict(attention_mask=attention_mask, role_clean_mask=role_clean_mask)
+    _model_kwargs = dict(
+        attention_mask=attention_mask, role_clean_mask=role_clean_mask,
+        role_active_block_id=role_active_block_id,
+    )
 
     if config.num_self_cond_cfg_tokens > 0:
         if x_pred_prev is None:
@@ -203,6 +211,7 @@ def _forward_sample(
     model_apply_fn, model_params, z, t_batch, x_pred_prev, config,
     cfg_scale, self_cond_cfg_scale, cond_seq, cond_seq_mask,
     attention_mask=None, role_clean_mask=None, cfg_source_mask=None,
+    role_active_block_id=None,
 ):
     """Forward pass with optional self-conditioning and CFG.
 
@@ -225,8 +234,14 @@ def _forward_sample(
     erasing information training never taught the model to operate without, and this
     grew more damaging to generation quality the more fine-tuning specialized the model
     toward an attention/CFG pattern it never actually saw at inference.
+
+    role_active_block_id: optional OWT-only opt-in block-causal extension, see
+    `_forward_sample_self_cond`'s docstring. Default None preserves original behavior.
     """
-    _model_kwargs = dict(attention_mask=attention_mask, role_clean_mask=role_clean_mask)
+    _model_kwargs = dict(
+        attention_mask=attention_mask, role_clean_mask=role_clean_mask,
+        role_active_block_id=role_active_block_id,
+    )
     v_cond, x_cond = _forward_sample_self_cond(
         model_apply_fn, model_params, z, t_batch, x_pred_prev, config,
         self_cond_cfg_scale=self_cond_cfg_scale,
@@ -261,6 +276,7 @@ def _ode_step(
     config, cfg_scale, self_cond_cfg_scale,
     cond_seq, cond_seq_mask,
     attention_mask=None, role_clean_mask=None, cfg_source_mask=None,
+    role_active_block_id=None,
 ):
     """Single ODE (Euler) step for sampling."""
     t_batch = jnp.full((z.shape[0],), t)
@@ -271,7 +287,7 @@ def _ode_step(
         cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
         cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
         attention_mask=attention_mask, role_clean_mask=role_clean_mask,
-        cfg_source_mask=cfg_source_mask,
+        cfg_source_mask=cfg_source_mask, role_active_block_id=role_active_block_id,
     )
     return z + (t_next - t) * v_pred, x_pred
 
@@ -282,6 +298,7 @@ def _sde_step(
     config, cfg_scale, self_cond_cfg_scale,
     cond_seq, cond_seq_mask, gamma, rng,
     attention_mask=None, role_clean_mask=None, cfg_source_mask=None,
+    role_active_block_id=None,
 ):
     """Per-step SDE-style sampler with hybrid (t-and-step) noise scaling.
 
@@ -302,6 +319,6 @@ def _sde_step(
         cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
         cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
         attention_mask=attention_mask, role_clean_mask=role_clean_mask,
-        cfg_source_mask=cfg_source_mask,
+        cfg_source_mask=cfg_source_mask, role_active_block_id=role_active_block_id,
     )
     return z_back + (t_next - t_back) * v_pred, x_pred

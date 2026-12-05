@@ -13,7 +13,7 @@ from utils.sampling_utils import (
 )
 from utils.block_utils import (
     sample_block_round, compute_staggered_timesteps, build_committed_context,
-    next_block_mask_from_boundary,
+    next_block_mask_from_boundary, compute_active_block_id,
 )
 
 
@@ -74,6 +74,8 @@ def train_step(
     clean_mask = cond_seq_mask
     t_pos = None
     role_clean_mask = None
+    role_active_block_id = None
+    block_attention_mode = getattr(config, "block_attention_mode", "legacy")
     encoder_input_ids = batch["input_ids"]
     prefix_corrupt_prob = float(getattr(config, "prefix_corrupt_prob", 0.0))
     prefix_corruption_applied = False
@@ -138,6 +140,24 @@ def train_step(
             # role-aware training behavior, bit-for-bit.
             legacy_train_attention = bool(getattr(config, "block_train_legacy_attention", False))
             role_clean_mask = None if legacy_train_attention else clean_mask[:, :, 0]
+
+            # OWT-only opt-in true block-causal attention ablation
+            # (config.block_attention_mode, see configs/config.py and
+            # docs/block_causal_attention_audit.md). Independent of
+            # legacy_train_attention above (validated mutually exclusive in
+            # train.py's _validate_block_attention_mode): when active, restricts
+            # ACTIVE queries to active keys in their own or an earlier commit-round
+            # block (on top of Fix C's existing clean/active split, which this
+            # requires -- role_clean_mask must be non-None). "legacy" (default,
+            # every existing config) leaves role_active_block_id at None, which
+            # makes modules.model.ELF.__call__'s build_role_attention_mask call
+            # reproduce the exact original Fix C formula, bit-for-bit.
+            block_attention_mode = getattr(config, "block_attention_mode", "legacy")
+            role_active_block_id = None
+            if role_clean_mask is not None and block_attention_mode != "legacy":
+                role_active_block_id = compute_active_block_id(
+                    active_mask_2d, boundary, config.block_size,
+                )
 
             if prefix_corrupt_prob > 0.0:
                 # Token-ID swap BEFORE the frozen T5 encoder runs (distinct from
@@ -350,6 +370,7 @@ def train_step(
             self_cond_cfg_scale=self_cond_cfg_input,
             t_pos=t_pos,
             role_clean_mask=role_clean_mask,
+            role_active_block_id=role_active_block_id,
         )
         net_out_init = jax.lax.stop_gradient(net_out_init)
         _, x_pred_init = net_out_to_v_x(net_out_init, z, t_phys_in, t_eps)
@@ -370,6 +391,7 @@ def train_step(
             "deterministic": True,
             "t_pos": t_pos,
             "role_clean_mask": role_clean_mask,
+            "role_active_block_id": role_active_block_id,
         }
         if config.self_cond_prob == 0:
             net_out_uncod = state.apply_fn({"params": params}, z, t, **kwargs)
@@ -407,6 +429,21 @@ def train_step(
 
         def _decoder_branch(_):
             # Decoder mode: encoder-noised latent (decoder_z) at t=1, CE loss on tokens.
+            #
+            # block_attention_mode="block_causal_both" (see configs/config.py,
+            # docs/block_causal_attention_audit.md section 2): the ONLY mode that
+            # masks this branch at all -- "legacy" and "block_causal_denoiser" both
+            # leave it exactly as before (no attention_mask/role_clean_mask passed,
+            # fully unmasked), since the whole point of "denoiser only" is to NOT
+            # touch this decoder path, matching the committed token ids inference
+            # would actually see under a denoiser-only ablation.
+            decoder_mask_kwargs = {}
+            if block_attention_mode == "block_causal_both" and role_clean_mask is not None:
+                decoder_mask_kwargs = {
+                    "attention_mask": denoiser_attention_mask,
+                    "role_clean_mask": role_clean_mask,
+                    "role_active_block_id": role_active_block_id,
+                }
             decoder_t = jnp.ones_like(t)
             decoder_input = (
                 jnp.concatenate([decoder_z, jnp.zeros_like(decoder_z)], axis=-1)
@@ -418,6 +455,7 @@ def train_step(
                 rngs={"dropout": model_dropout_rng},
                 self_cond_cfg_scale=self_cond_cfg_scale,
                 decoder_step_active=jnp.array(True),
+                **decoder_mask_kwargs,
             )
             log_probs = jax.nn.log_softmax(decoder_logits.astype(jnp.float32), axis=-1)
             ce = -jnp.take_along_axis(log_probs, decoder_targets[..., None], axis=-1).squeeze(-1)
@@ -445,6 +483,7 @@ def train_step(
                 decoder_step_active=jnp.array(False),
                 t_pos=t_pos,
                 role_clean_mask=role_clean_mask,
+                role_active_block_id=role_active_block_id,
             )
             v_pred, _ = net_out_to_v_x(net_out, denoiser_z, denoiser_t, t_eps)
             v_final_target = get_v_target(

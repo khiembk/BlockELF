@@ -1,0 +1,245 @@
+{
+  "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/elf_block/outputs/elf_b-owt-block16-t1f-rho050-prefixcorrupt-fixed-80k/checkpoint_40000",
+  "loaded_step": 40000,
+  "config_path": "configs/training_configs/train_owt_ELF-B_block16_t1f_rho050_prefixcorrupt_fixed_80k.yml",
+  "config_override": [],
+  "seed": 12345,
+  "num_samples": 32,
+  "rounds": [
+    0,
+    8,
+    16,
+    32,
+    48
+  ],
+  "block_size": 16,
+  "canvas_length": 1024,
+  "sampling_method": "sde",
+  "num_sampling_steps": [
+    32
+  ],
+  "cfgs": [
+    1
+  ],
+  "self_cond_cfg_scales": [
+    3
+  ],
+  "sde_gamma": 1.5,
+  "time_schedule": "logit_normal",
+  "role_aware_uncond_attention": false,
+  "results": [
+    {
+      "round": 0,
+      "boundary": 0,
+      "next_block_range": [
+        0,
+        16
+      ],
+      "future_range": [
+        16,
+        1024
+      ],
+      "denoiser_single_forward": {
+        "t_mid": 0.2062869518995285,
+        "v_next_block_rms_diff": 0.19772259891033173,
+        "v_next_block_rms_base": 2.5125114917755127,
+        "v_next_block_rel_change": 0.07869520181601533,
+        "x_next_block_rms_diff": 0.15693500638008118,
+        "x_next_block_rms_base": 0.3693358600139618,
+        "x_next_block_rel_change": 0.42491137030167786
+      },
+      "reproducibility": {
+        "v_rms_diff": 0.0,
+        "x_rms_diff": 0.0
+      },
+      "positive_control_past_block_flip": null,
+      "decoder_forward_isolated": {
+        "mean_kl_base_vs_pert": 0.07412150502204895,
+        "mean_tv": 0.017386483028531075,
+        "frac_argmax_changed": 0.01953125
+      },
+      "full_trajectory": {
+        "n_sde_steps": 32,
+        "z_final_next_block_rms_diff": 0.7130361199378967,
+        "z_final_next_block_rel_change": 0.8639860343902634,
+        "frac_argmax_changed": 0.560546875
+      }
+    },
+    {
+      "round": 8,
+      "boundary": 128,
+      "next_block_range": [
+        128,
+        144
+      ],
+      "future_range": [
+        144,
+        1024
+      ],
+      "denoiser_single_forward": {
+        "t_mid": 0.17869718372821808,
+        "v_next_block_rms_diff": 0.14873427152633667,
+        "v_next_block_rms_base": 2.424830675125122,
+        "v_next_block_rel_change": 0.06133800312414059,
+        "x_next_block_rms_diff": 0.12215587496757507,
+        "x_next_block_rms_base": 0.3456954061985016,
+        "x_next_block_rel_change": 0.35336273718787
+      },
+      "reproducibility": {
+        "v_rms_diff": 0.0,
+        "x_rms_diff": 0.0
+      },
+      "positive_control_past_block_flip": {
+        "flip_range": [
+          112,
+          128
+        ],
+        "v_next_block_rms_diff": 0.08931342512369156,
+        "v_next_block_rel_change": 0.03683285024389712
+      },
+      "decoder_forward_isolated": {
+        "mean_kl_base_vs_pert": 0.027254261076450348,
+        "mean_tv": 0.009463074617087841,
+        "frac_argmax_changed": 0.0078125
+      },
+      "full_trajectory": {
+        "n_sde_steps": 32,
+        "z_final_next_block_rms_diff": 0.6118308901786804,
+        "z_final_next_block_rel_change": 0.7361062954799265,
+        "frac_argmax_changed": 0.443359375
+      }
+    },
+    {
+      "round": 16,
+      "boundary": 256,
+      "next_block_range": [
+        256,
+        272
+      ],
+      "future_range": [
+        272,
+        1024
+      ],
+      "denoiser_single_forward": {
+        "t_mid": 0.17109355330467224,
+        "v_next_block_rms_diff": 0.13835389912128448,
+        "v_next_block_rms_base": 2.4089407920837402,
+        "v_next_block_rel_change": 0.057433499227520654,
+        "x_next_block_rms_diff": 0.11468242853879929,
+        "x_next_block_rms_base": 0.3581081032752991,
+        "x_next_block_rel_change": 0.32024527646791634
+      },
+      "reproducibility": {
+        "v_rms_diff": 0.0,
+        "x_rms_diff": 0.0
+      },
+      "positive_control_past_block_flip": {
+        "flip_range": [
+          240,
+          256
+        ],
+        "v_next_block_rms_diff": 0.11249230802059174,
+        "v_next_block_rel_change": 0.04669783017924886
+      },
+      "decoder_forward_isolated": {
+        "mean_kl_base_vs_pert": 0.022048640996217728,
+        "mean_tv": 0.007340258918702602,
+        "frac_argmax_changed": 0.005859375
+      },
+      "full_trajectory": {
+        "n_sde_steps": 32,
+        "z_final_next_block_rms_diff": 0.5905051827430725,
+        "z_final_next_block_rel_change": 0.711868168806252,
+        "frac_argmax_changed": 0.41796875
+      }
+    },
+    {
+      "round": 32,
+      "boundary": 512,
+      "next_block_range": [
+        512,
+        528
+      ],
+      "future_range": [
+        528,
+        1024
+      ],
+      "denoiser_single_forward": {
+        "t_mid": 0.16263356804847717,
+        "v_next_block_rms_diff": 0.14727729558944702,
+        "v_next_block_rms_base": 2.3915562629699707,
+        "v_next_block_rel_change": 0.06158219978757669,
+        "x_next_block_rms_diff": 0.12332507222890854,
+        "x_next_block_rms_base": 0.36317822337150574,
+        "x_next_block_rel_change": 0.33957177025659846
+      },
+      "reproducibility": {
+        "v_rms_diff": 0.0,
+        "x_rms_diff": 0.0
+      },
+      "positive_control_past_block_flip": {
+        "flip_range": [
+          496,
+          512
+        ],
+        "v_next_block_rms_diff": 0.10658042877912521,
+        "v_next_block_rel_change": 0.04456530269823866
+      },
+      "decoder_forward_isolated": {
+        "mean_kl_base_vs_pert": 0.04139202833175659,
+        "mean_tv": 0.019034583121538162,
+        "frac_argmax_changed": 0.013671875
+      },
+      "full_trajectory": {
+        "n_sde_steps": 32,
+        "z_final_next_block_rms_diff": 0.4498179256916046,
+        "z_final_next_block_rel_change": 0.5540565204728445,
+        "frac_argmax_changed": 0.296875
+      }
+    },
+    {
+      "round": 48,
+      "boundary": 768,
+      "next_block_range": [
+        768,
+        784
+      ],
+      "future_range": [
+        784,
+        1024
+      ],
+      "denoiser_single_forward": {
+        "t_mid": 0.1465541273355484,
+        "v_next_block_rms_diff": 0.1352022886276245,
+        "v_next_block_rms_base": 2.3483211994171143,
+        "v_next_block_rel_change": 0.05757401869096254,
+        "x_next_block_rms_diff": 0.11538782715797424,
+        "x_next_block_rms_base": 0.35591447353363037,
+        "x_next_block_rel_change": 0.3242009969765145
+      },
+      "reproducibility": {
+        "v_rms_diff": 0.0,
+        "x_rms_diff": 0.0
+      },
+      "positive_control_past_block_flip": {
+        "flip_range": [
+          752,
+          768
+        ],
+        "v_next_block_rms_diff": 0.1054225042462349,
+        "v_next_block_rel_change": 0.04489271070431175
+      },
+      "decoder_forward_isolated": {
+        "mean_kl_base_vs_pert": 0.04255763068795204,
+        "mean_tv": 0.02023947238922119,
+        "frac_argmax_changed": 0.025390625
+      },
+      "full_trajectory": {
+        "n_sde_steps": 32,
+        "z_final_next_block_rms_diff": 0.5214080214500427,
+        "z_final_next_block_rel_change": 0.6517143739868386,
+        "frac_argmax_changed": 0.408203125
+      }
+    }
+  ]
+}

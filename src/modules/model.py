@@ -7,6 +7,7 @@ from modules.layers import (
     TextRotaryEmbeddingFast, TimestepEmbedder,
     DEFAULT_KERNEL_INIT, DEFAULT_BIAS_INIT, NORMAL_INIT_002,
 )
+from utils.block_utils import build_role_attention_mask
 
 
 class ELFBlock(nn.Module):
@@ -76,6 +77,7 @@ class ELF(nn.Module):
     def __call__(
         self, x, t, attention_mask=None, deterministic=True,
         self_cond_cfg_scale=None, decoder_step_active=None, t_pos=None, role_clean_mask=None,
+        role_active_block_id=None,
     ):
         """x: (N, S, C) or (N, S, 2C) with self-cond. t: (N,). attention_mask: (N, S), 1=valid.
 
@@ -99,6 +101,18 @@ class ELF(nn.Module):
         so active positions still receive time/CFG/mode conditioning. None (default):
         no behavior change, `attention_mask` is used exactly as before (unrestricted
         bidirectional attention when also None, as in every pre-Fix-C config).
+
+        role_active_block_id: optional (N, S) int32 — OWT-only opt-in block-causal
+        extension (`configs.config.Config.block_attention_mode`; see
+        `utils.block_utils.compute_active_block_id`/`build_role_attention_mask` for the
+        exact allow(q,j) rule and docs/block_causal_attention_audit.md for the
+        motivation). Meaningful only where `role_clean_mask` is False (active target
+        positions); ignored entirely when `role_clean_mask` is None. Adds ONE
+        restriction on top of Fix C: an active query may only attend to active keys
+        whose block index is <= its own (bidirectional within a block, causal across
+        blocks) — it never changes clean-query or active-query-sees-committed-key
+        behavior. None (default): no behavior change, identical to pre-existing Fix C
+        (every active query still sees every active key, regardless of block).
         """
         patch_size = 1
         head_dim = self.hidden_size // self.num_heads
@@ -163,9 +177,18 @@ class ELF(nn.Module):
             # here, it must pass the real validity mask in via `attention_mask` too.
             is_clean_special = jnp.ones((B, model_mode_offset + prefix_len), dtype=bool)
             is_clean_full = jnp.concatenate([is_clean_special, role_clean_mask.astype(bool)], axis=1)
-            is_clean_q = is_clean_full[:, :, None]
-            is_clean_k = is_clean_full[:, None, :]
-            role_mask = jnp.where(is_clean_q, is_clean_k, jnp.ones_like(is_clean_k)).astype(jnp.float32)
+            active_block_id_full = None
+            if role_active_block_id is not None:
+                # Special tokens are always "clean" (is_clean_full=True there), so
+                # their block id is never read by build_role_attention_mask -- any
+                # sentinel works; -1 matches compute_active_block_id's convention.
+                special_block_id = jnp.full(
+                    (B, model_mode_offset + prefix_len), -1, dtype=role_active_block_id.dtype,
+                )
+                active_block_id_full = jnp.concatenate(
+                    [special_block_id, role_active_block_id], axis=1,
+                )
+            role_mask = build_role_attention_mask(is_clean_full, active_block_id_full)
             if attention_mask is not None:
                 role_mask = role_mask * attention_mask[:, None, :]
             attention_mask = role_mask.astype(x.dtype)
